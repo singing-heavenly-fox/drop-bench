@@ -553,19 +553,29 @@ export default function App() {
 
           {/* Right: Local Sandbox Pill + Active Bench Counter & Clear */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <div className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] sm:text-xs font-mono">
+            <div
+              title="100% processed locally in memory — 0 B sent over network"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[10px] sm:text-xs font-mono tabular-nums"
+            >
               <span className="relative flex h-1.5 w-1.5 shrink-0">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
                 <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
               </span>
-              <span className="hidden sm:inline">LOCAL SANDBOX · 0B UPLOADED</span>
-              <span className="sm:hidden">LOCAL · 0B</span>
+              <span className="hidden sm:inline">
+                LOCAL SANDBOX ·{' '}
+                {files.length > 0
+                  ? `${formatBytes(totalSize)} LOADED (${files.length} ${files.length === 1 ? 'FILE' : 'FILES'})`
+                  : '0 B LOADED'}
+              </span>
+              <span className="sm:hidden">
+                LOCAL · {formatBytes(totalSize)}
+              </span>
             </div>
 
             {files.length > 0 && (
               <>
-                <span className="hidden md:block w-px h-4 bg-white/[0.08]" />
-                <span className="hidden md:inline font-mono text-[11px] text-zinc-400 tabular-nums">
+                <span className="hidden lg:block w-px h-4 bg-white/[0.08]" />
+                <span className="hidden lg:inline font-mono text-[11px] text-zinc-400 tabular-nums">
                   {files.length} {files.length === 1 ? 'file' : 'files'} ·{' '}
                   {formatBytes(totalSize)}
                 </span>
@@ -577,7 +587,7 @@ export default function App() {
                 >
                   <Icon name="X" size={14} className="sm:hidden" />
                   <span>Clear</span>
-                  <kbd className="hidden sm:inline-flex kbd-cap">Esc</kbd>
+                  <kbd className="hidden sm:inline-flex kbd-cap desktop-kbd-only">Esc</kbd>
                 </button>
               </>
             )}
@@ -652,9 +662,6 @@ export default function App() {
                 onFiles={addFiles}
                 disabled={files.length >= MAX_FILES}
                 maxFiles={MAX_FILES}
-                onPasteFallback={() =>
-                  showToast('Tap inside Quick Paste or allow clipboard access.', 'error')
-                }
               />
               <FileTray
                 files={files}

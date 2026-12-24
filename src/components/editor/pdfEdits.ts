@@ -54,6 +54,8 @@ export interface PdfTextOverlay extends PdfOverlayBase {
   renderAsPatch?: boolean;
   /** Optional pre-rendered high-DPI PNG patch (e.g. from Clone Text OCR compositor) */
   customPatchPngUrl?: string;
+  /** Curved-ribbon transparent PNG for erasing original text cleanly on PDF export */
+  originErasePngUrl?: string;
   /** Pre-rendered patch natural PDF-point size (used with customPatchPngUrl) */
   customPatchSizePt?: { width: number; height: number };
 }

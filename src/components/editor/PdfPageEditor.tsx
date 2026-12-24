@@ -489,23 +489,31 @@ export const PdfPageEditor = forwardRef<EditorHandle, PdfPageEditorProps>(
             if (!isTextEdit(edit)) continue;
 
             if (edit.customPatchPngUrl) {
-              if (
-                edit.type === 'edited-text' &&
-                edit.originCoverRect &&
-                edit.coverHex
-              ) {
+              if (edit.type === 'edited-text' && edit.originCoverRect) {
                 const safeCover = sanitizeRectPt(edit.originCoverRect, box);
-                const [br, bg, bb] = hexToRgb01(edit.coverHex);
-                const covX = box.x + safeCover.x - 0.5;
+                const covX = box.x + safeCover.x;
                 const covY =
-                  box.y + box.height - safeCover.y - safeCover.height - 0.5;
-                copiedPage.drawRectangle({
-                  x: covX,
-                  y: covY,
-                  width: safeCover.width + 1,
-                  height: safeCover.height + 1,
-                  color: rgb(br, bg, bb),
-                });
+                  box.y + box.height - safeCover.y - safeCover.height;
+
+                if (edit.originErasePngUrl) {
+                  const eraseBytes = dataUrlToUint8Array(edit.originErasePngUrl);
+                  const embeddedErase = await outDoc.embedPng(eraseBytes);
+                  copiedPage.drawImage(embeddedErase, {
+                    x: covX,
+                    y: covY,
+                    width: safeCover.width,
+                    height: safeCover.height,
+                  });
+                } else if (edit.coverHex) {
+                  const [br, bg, bb] = hexToRgb01(edit.coverHex);
+                  copiedPage.drawRectangle({
+                    x: covX - 0.5,
+                    y: covY - 0.5,
+                    width: safeCover.width + 1,
+                    height: safeCover.height + 1,
+                    color: rgb(br, bg, bb),
+                  });
+                }
               }
 
               const patchBytes = dataUrlToUint8Array(edit.customPatchPngUrl);
@@ -955,7 +963,7 @@ export const PdfPageEditor = forwardRef<EditorHandle, PdfPageEditorProps>(
 
             <div className="flex items-center gap-2 shrink-0">
               {viewMode === 'pages' && (
-                <span className="hidden md:inline font-mono text-[10px] text-zinc-600">
+                <span className="desktop-kbd-only font-mono text-[10px] text-zinc-600">
                   Double-click a page to edit its text
                 </span>
               )}
@@ -1078,7 +1086,7 @@ export const PdfPageEditor = forwardRef<EditorHandle, PdfPageEditorProps>(
                               e.stopPropagation();
                               openPageContentEditor(page.uid);
                             }}
-                            className="hidden md:inline-flex opacity-0 group-hover:opacity-100 absolute bottom-2 left-1/2 -translate-x-1/2 items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-950/90 border border-amber-500/50 text-[10px] font-mono font-medium text-amber-300 hover:bg-amber-500 hover:text-zinc-950 transition-all cursor-pointer whitespace-nowrap"
+                            className="desktop-kbd-only inline-flex opacity-0 group-hover:opacity-100 absolute bottom-2 left-1/2 -translate-x-1/2 items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-950/90 border border-amber-500/50 text-[10px] font-mono font-medium text-amber-300 hover:bg-amber-500 hover:text-zinc-950 transition-all cursor-pointer whitespace-nowrap"
                           >
                             <Icon name="Type" size={11} />
                             Edit Text
@@ -1124,7 +1132,7 @@ export const PdfPageEditor = forwardRef<EditorHandle, PdfPageEditorProps>(
                               e.stopPropagation();
                               openPageContentEditor(page.uid);
                             }}
-                            className="md:hidden inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-md bg-amber-500/15 border border-amber-500/40 font-mono text-[10px] font-semibold text-amber-300 cursor-pointer"
+                            className="touch-ui-only inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-md bg-amber-500/15 border border-amber-500/40 font-mono text-[10px] font-semibold text-amber-300 cursor-pointer"
                           >
                             <Icon name="Type" size={11} />
                             Edit
@@ -1132,7 +1140,7 @@ export const PdfPageEditor = forwardRef<EditorHandle, PdfPageEditorProps>(
                         )}
 
                         {/* Desktop inline action icons */}
-                        <div className="hidden md:flex items-center gap-0.5">
+                        <div className="desktop-kbd-only flex items-center gap-0.5">
                           <button
                             type="button"
                             onClick={() => movePage(index, index - 1)}
@@ -1183,8 +1191,8 @@ export const PdfPageEditor = forwardRef<EditorHandle, PdfPageEditorProps>(
                         </div>
                       </div>
 
-                      {/* Mobile permanent action row (never hidden on hover) */}
-                      <div className="grid grid-cols-5 gap-1 pt-1.5 border-t border-white/[0.06] md:hidden">
+                      {/* Touch permanent action row (never hidden on hover) */}
+                      <div className="touch-ui-only grid grid-cols-5 gap-1 pt-1.5 border-t border-white/[0.06]">
                         <button
                           type="button"
                           onClick={() => movePage(index, index - 1)}

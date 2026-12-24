@@ -42,6 +42,7 @@ import { matchEmbeddedFont } from './pdfFonts';
 import type { LoadedFontEntry } from './pdfFonts';
 import {
   createOcrSession,
+  getCurveAngleDeg,
   prepareLineRenderCache,
   releaseLineRenderCache,
   renderLineCacheToPatch,
@@ -265,6 +266,8 @@ export function PdfContentEditor({
     extraSoftnessPx: 0,
     fallbackFont: 'auto',
     useSourceCloning: true,
+    followCurve: true,
+    tiltDeg: 0,
   });
 
   const ocrSessionRef = useRef<CloneOcrSession | null>(null);
@@ -347,6 +350,8 @@ export function PdfContentEditor({
         extraSoftnessPx: 0,
         fallbackFont: 'auto',
         useSourceCloning: true,
+        followCurve: true,
+        tiltDeg: 0,
       });
     }
     setShowCloneFineTune(false);
@@ -1189,6 +1194,7 @@ export function PdfContentEditor({
       updateEdit(editId, {
         text: nextText,
         customPatchPngUrl: patchRes.pngDataUrl,
+        originErasePngUrl: patchRes.erasePngDataUrl,
         customPatchSizePt: { width: newWidthPt, height: newHeightPt },
         rect: {
           ...existing.rect,
@@ -1258,6 +1264,8 @@ export function PdfContentEditor({
         extraSoftnessPx: 0,
         fallbackFont: 'auto',
         useSourceCloning: true,
+        followCurve: true,
+        tiltDeg: 0,
       };
       const patchRes = renderLineCacheToPatch(lineCache, bank, prefillText, {
         ...initialOpts,
@@ -1312,6 +1320,7 @@ export function PdfContentEditor({
         opacity: 1,
         rotation: 0,
         customPatchPngUrl: patchRes.pngDataUrl,
+        originErasePngUrl: patchRes.erasePngDataUrl,
         customPatchSizePt: {
           width: patchRectPt.width,
           height: patchRectPt.height,
@@ -1875,11 +1884,36 @@ export function PdfContentEditor({
                     <Icon name="Wand2" size={11} />
                     <span>Fine-Tune</span>
                   </button>
-                  {cloneFineTune.statsLabel && (
-                    <span className="font-mono text-[10px] text-emerald-400/90 truncate max-w-[260px]">
-                      {cloneFineTune.statsLabel}
-                    </span>
-                  )}
+                  {(() => {
+                    const cLine = clonedLinesMapRef.current.get(activeEdit.id);
+                    const cDeg = cLine
+                      ? getCurveAngleDeg(cLine.curve, cLine.bbox.x0, cLine.bbox.x1)
+                      : 0;
+                    const hasC =
+                      cLine !== undefined &&
+                      (Math.abs(cDeg) >= 0.25 || cLine.curve.mode === 'quadratic');
+
+                    return (
+                      <>
+                        {hasC && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 font-mono text-[10px] text-amber-300 tabular-nums">
+                            Curve Lock: {cDeg >= 0 ? '+' : ''}
+                            {cDeg.toFixed(1)}°
+                          </span>
+                        )}
+                        {cLine && cLine.lowConfidenceWordCount > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 font-mono text-[10px] text-rose-300">
+                            Low-conf OCR ({cLine.lowConfidenceWordCount})
+                          </span>
+                        )}
+                        {cloneFineTune.statsLabel && (
+                          <span className="font-mono text-[10px] text-emerald-400/90 truncate max-w-[260px]">
+                            {cloneFineTune.statsLabel}
+                          </span>
+                        )}
+                      </>
+                    );
+                  })()}
                 </>
               ) : (
                 <>
@@ -2226,6 +2260,26 @@ export function PdfContentEditor({
                   </span>
                 </label>
 
+                <label className="inline-flex items-center gap-2 text-zinc-400">
+                  <span>Tilt</span>
+                  <input
+                    type="range"
+                    min={-5}
+                    max={5}
+                    step={0.1}
+                    value={cloneFineTune.tiltDeg ?? 0}
+                    onChange={(e) => {
+                      const next = { ...cloneFineTune, tiltDeg: Number(e.target.value) };
+                      recomputeClonedPatch(activeEdit.id, activeEdit.text, next);
+                    }}
+                    className="w-20 accent-amber-500 cursor-pointer"
+                  />
+                  <span className="text-zinc-200 tabular-nums w-10">
+                    {(cloneFineTune.tiltDeg ?? 0) >= 0 ? '+' : ''}
+                    {(cloneFineTune.tiltDeg ?? 0).toFixed(1)}°
+                  </span>
+                </label>
+
                 <div className="inline-flex items-center gap-1">
                   <span className="text-zinc-500 mr-1">Fallback:</span>
                   {(['auto', 'serif', 'sans', 'mono'] as FallbackFontChoice[]).map((f) => (
@@ -2246,6 +2300,19 @@ export function PdfContentEditor({
                     </button>
                   ))}
                 </div>
+
+                <label className="inline-flex items-center gap-1.5 text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={cloneFineTune.followCurve ?? true}
+                    onChange={(e) => {
+                      const next = { ...cloneFineTune, followCurve: e.target.checked };
+                      recomputeClonedPatch(activeEdit.id, activeEdit.text, next);
+                    }}
+                    className="accent-amber-500"
+                  />
+                  <span>Follow Scan Curve</span>
+                </label>
 
                 <label className="inline-flex items-center gap-1.5 text-zinc-300 cursor-pointer select-none">
                   <input
@@ -2562,19 +2629,35 @@ export function PdfContentEditor({
 
               return (
                 <div key={edit.id}>
-                  {/* DECOUPLED originCoverRect: stays LOCKED over original PDF text */}
-                  {edit.type === 'edited-text' && edit.originCoverRect && edit.coverHex && (
-                    <span
-                      aria-hidden="true"
-                      style={{
-                        left: `${(edit.originCoverRect.x / pageSize.width) * 100}%`,
-                        top: `${(edit.originCoverRect.y / pageSize.height) * 100}%`,
-                        width: `${(edit.originCoverRect.width / pageSize.width) * 100}%`,
-                        height: `${(edit.originCoverRect.height / pageSize.height) * 100}%`,
-                        backgroundColor: edit.coverHex,
-                      }}
-                      className="pointer-events-none absolute z-[5]"
-                    />
+                  {/* DECOUPLED originCoverRect: stays LOCKED over original PDF text (curved ribbon PNG when available) */}
+                  {edit.type === 'edited-text' && edit.originCoverRect && (edit.originErasePngUrl || edit.coverHex) && (
+                    edit.originErasePngUrl ? (
+                      <img
+                        src={edit.originErasePngUrl}
+                        alt=""
+                        aria-hidden="true"
+                        draggable={false}
+                        style={{
+                          left: `${(edit.originCoverRect.x / pageSize.width) * 100}%`,
+                          top: `${(edit.originCoverRect.y / pageSize.height) * 100}%`,
+                          width: `${(edit.originCoverRect.width / pageSize.width) * 100}%`,
+                          height: `${(edit.originCoverRect.height / pageSize.height) * 100}%`,
+                        }}
+                        className="pointer-events-none absolute z-[5] object-fill select-none"
+                      />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          left: `${(edit.originCoverRect.x / pageSize.width) * 100}%`,
+                          top: `${(edit.originCoverRect.y / pageSize.height) * 100}%`,
+                          width: `${(edit.originCoverRect.width / pageSize.width) * 100}%`,
+                          height: `${(edit.originCoverRect.height / pageSize.height) * 100}%`,
+                          backgroundColor: edit.coverHex,
+                        }}
+                        className="pointer-events-none absolute z-[5]"
+                      />
+                    )
                   )}
 
                   {/* Movable & Resizable Text Overlay */}
@@ -3165,120 +3248,185 @@ export function PdfContentEditor({
               {/* Tab: Clone Text Fine-Tune */}
               {mobileInspectorTab === 'clone' &&
                 isTextEdit(activeEdit) &&
-                clonedLinesMapRef.current.has(activeEdit.id) && (
-                  <div className="space-y-2.5 font-mono text-[11px]">
-                    {cloneFineTune.statsLabel && (
-                      <div className="text-emerald-400/90 text-[10px] truncate">
-                        {cloneFineTune.statsLabel}
+                clonedLinesMapRef.current.has(activeEdit.id) &&
+                (() => {
+                  const cLine = clonedLinesMapRef.current.get(activeEdit.id);
+                  const cDeg = cLine
+                    ? getCurveAngleDeg(cLine.curve, cLine.bbox.x0, cLine.bbox.x1)
+                    : 0;
+                  const hasC =
+                    cLine !== undefined &&
+                    (Math.abs(cDeg) >= 0.25 || cLine.curve.mode === 'quadratic');
+
+                  return (
+                    <div className="space-y-2.5 font-mono text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {cloneFineTune.statsLabel && (
+                          <span className="text-emerald-400/90 text-[10px] truncate">
+                            {cloneFineTune.statsLabel}
+                          </span>
+                        )}
+                        {hasC && (
+                          <span className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px] tabular-nums">
+                            Curve Lock: {cDeg >= 0 ? '+' : ''}
+                            {cDeg.toFixed(1)}°
+                          </span>
+                        )}
+                        {cLine && cLine.lowConfidenceWordCount > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-px rounded bg-rose-500/15 border border-rose-500/35 text-rose-300 text-[10px]">
+                            Low-conf OCR ({cLine.lowConfidenceWordCount})
+                          </span>
+                        )}
                       </div>
-                    )}
-                    <div className="grid grid-cols-3 gap-2">
-                      <label className="space-y-1 text-zinc-400 text-[10px]">
-                        <div className="flex justify-between">
-                          <span>Tracking</span>
-                          <span className="text-zinc-200 tabular-nums">
-                            {(cloneFineTune.trackingPx ?? 0).toFixed(1)}px
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={-2}
-                          max={4}
-                          step={0.1}
-                          value={cloneFineTune.trackingPx ?? 0}
-                          onChange={(e) =>
-                            recomputeClonedPatch(activeEdit.id, activeEdit.text, {
-                              ...cloneFineTune,
-                              trackingPx: Number(e.target.value),
-                            })
-                          }
-                          className="w-full accent-amber-500"
-                        />
-                      </label>
-                      <label className="space-y-1 text-zinc-400 text-[10px]">
-                        <div className="flex justify-between">
-                          <span>Baseline</span>
-                          <span className="text-zinc-200 tabular-nums">
-                            {(cloneFineTune.baselineShiftPx ?? 0).toFixed(1)}px
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={-4}
-                          max={4}
-                          step={0.5}
-                          value={cloneFineTune.baselineShiftPx ?? 0}
-                          onChange={(e) =>
-                            recomputeClonedPatch(activeEdit.id, activeEdit.text, {
-                              ...cloneFineTune,
-                              baselineShiftPx: Number(e.target.value),
-                            })
-                          }
-                          className="w-full accent-amber-500"
-                        />
-                      </label>
-                      <label className="space-y-1 text-zinc-400 text-[10px]">
-                        <div className="flex justify-between">
-                          <span>Blur</span>
-                          <span className="text-zinc-200 tabular-nums">
-                            {(cloneFineTune.extraSoftnessPx ?? 0).toFixed(1)}px
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1.2}
-                          step={0.1}
-                          value={cloneFineTune.extraSoftnessPx ?? 0}
-                          onChange={(e) =>
-                            recomputeClonedPatch(activeEdit.id, activeEdit.text, {
-                              ...cloneFineTune,
-                              extraSoftnessPx: Number(e.target.value),
-                            })
-                          }
-                          className="w-full accent-amber-500"
-                        />
-                      </label>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="inline-flex items-center gap-1">
-                        {(['auto', 'serif', 'sans', 'mono'] as FallbackFontChoice[]).map((f) => (
-                          <button
-                            key={f}
-                            type="button"
-                            onClick={() =>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-1 text-zinc-400 text-[10px]">
+                          <div className="flex justify-between">
+                            <span>Tracking</span>
+                            <span className="text-zinc-200 tabular-nums">
+                              {(cloneFineTune.trackingPx ?? 0).toFixed(1)}px
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-2}
+                            max={4}
+                            step={0.1}
+                            value={cloneFineTune.trackingPx ?? 0}
+                            onChange={(e) =>
                               recomputeClonedPatch(activeEdit.id, activeEdit.text, {
                                 ...cloneFineTune,
-                                fallbackFont: f,
+                                trackingPx: Number(e.target.value),
                               })
                             }
-                            className={`h-8 px-2 rounded uppercase text-[10px] cursor-pointer ${
-                              (cloneFineTune.fallbackFont ?? 'auto') === f
-                                ? 'bg-amber-500 text-zinc-950 font-semibold'
-                                : 'bg-[#181A20] border border-white/[0.08] text-zinc-300'
-                            }`}
-                          >
-                            {f}
-                          </button>
-                        ))}
+                            className="w-full accent-amber-500"
+                          />
+                        </label>
+                        <label className="space-y-1 text-zinc-400 text-[10px]">
+                          <div className="flex justify-between">
+                            <span>Baseline</span>
+                            <span className="text-zinc-200 tabular-nums">
+                              {(cloneFineTune.baselineShiftPx ?? 0).toFixed(1)}px
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-4}
+                            max={4}
+                            step={0.5}
+                            value={cloneFineTune.baselineShiftPx ?? 0}
+                            onChange={(e) =>
+                              recomputeClonedPatch(activeEdit.id, activeEdit.text, {
+                                ...cloneFineTune,
+                                baselineShiftPx: Number(e.target.value),
+                              })
+                            }
+                            className="w-full accent-amber-500"
+                          />
+                        </label>
+                        <label className="space-y-1 text-zinc-400 text-[10px]">
+                          <div className="flex justify-between">
+                            <span>Blur</span>
+                            <span className="text-zinc-200 tabular-nums">
+                              {(cloneFineTune.extraSoftnessPx ?? 0).toFixed(1)}px
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1.2}
+                            step={0.1}
+                            value={cloneFineTune.extraSoftnessPx ?? 0}
+                            onChange={(e) =>
+                              recomputeClonedPatch(activeEdit.id, activeEdit.text, {
+                                ...cloneFineTune,
+                                extraSoftnessPx: Number(e.target.value),
+                              })
+                            }
+                            className="w-full accent-amber-500"
+                          />
+                        </label>
+                        <label className="space-y-1 text-zinc-400 text-[10px]">
+                          <div className="flex justify-between">
+                            <span>Tilt</span>
+                            <span className="text-zinc-200 tabular-nums">
+                              {(cloneFineTune.tiltDeg ?? 0) >= 0 ? '+' : ''}
+                              {(cloneFineTune.tiltDeg ?? 0).toFixed(1)}°
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-5}
+                            max={5}
+                            step={0.1}
+                            value={cloneFineTune.tiltDeg ?? 0}
+                            onChange={(e) =>
+                              recomputeClonedPatch(activeEdit.id, activeEdit.text, {
+                                ...cloneFineTune,
+                                tiltDeg: Number(e.target.value),
+                              })
+                            }
+                            className="w-full accent-amber-500"
+                          />
+                        </label>
                       </div>
-                      <label className="inline-flex items-center gap-1.5 text-zinc-200 text-[11px] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={cloneFineTune.useSourceCloning ?? true}
-                          onChange={(e) =>
-                            recomputeClonedPatch(activeEdit.id, activeEdit.text, {
-                              ...cloneFineTune,
-                              useSourceCloning: e.target.checked,
-                            })
-                          }
-                          className="w-4 h-4 accent-amber-500"
-                        />
-                        <span>Clone Glyphs</span>
-                      </label>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex items-center gap-1">
+                          {(['auto', 'serif', 'sans', 'mono'] as FallbackFontChoice[]).map((f) => (
+                            <button
+                              key={f}
+                              type="button"
+                              onClick={() =>
+                                recomputeClonedPatch(activeEdit.id, activeEdit.text, {
+                                  ...cloneFineTune,
+                                  fallbackFont: f,
+                                })
+                              }
+                              className={`h-8 px-2 rounded uppercase text-[10px] cursor-pointer ${
+                                (cloneFineTune.fallbackFont ?? 'auto') === f
+                                  ? 'bg-amber-500 text-zinc-950 font-semibold'
+                                  : 'bg-[#181A20] border border-white/[0.08] text-zinc-300'
+                              }`}
+                            >
+                              {f}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex items-center gap-1.5 text-zinc-200 text-[11px] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={cloneFineTune.followCurve ?? true}
+                              onChange={(e) =>
+                                recomputeClonedPatch(activeEdit.id, activeEdit.text, {
+                                  ...cloneFineTune,
+                                  followCurve: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-amber-500"
+                            />
+                            <span>Follow Curve</span>
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 text-zinc-200 text-[11px] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={cloneFineTune.useSourceCloning ?? true}
+                              onChange={(e) =>
+                                recomputeClonedPatch(activeEdit.id, activeEdit.text, {
+                                  ...cloneFineTune,
+                                  useSourceCloning: e.target.checked,
+                                })
+                              }
+                              className="w-4 h-4 accent-amber-500"
+                            />
+                            <span>Clone Glyphs</span>
+                          </label>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
             </div>
           )}
         </div>

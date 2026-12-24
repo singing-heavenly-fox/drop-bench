@@ -1,14 +1,16 @@
 /* ------------------------------------------------------------------
-   cloneTextEngine — 100% local, zero-freeze Context-Band OCR, strict
-   style-gated glyph cloning (monochrome alpha re-tinting + tight-ink
-   sliver removal), live-typing cached compositing, and calibrated
-   fallback rendering.
+   cloneTextEngine — 100% local, curve-aware Context-Band OCR:
+     • Fast pre-OCR column-slice curve fit + bilinear strip dewarping
+     • Non-descender quadratic/linear baseline curve refinement
+     • Strict ASCII + aspect + multi-component mixed-script guard
+     • Curved-ribbon background reconstruction (no clipped neighbor lines)
+     • Curve-following glyph stamping & 2px-slice curved suffix shifting
    ------------------------------------------------------------------ */
 
 import type Tesseract from 'tesseract.js';
 import {
   analyzeTargetLineStyleFromBuf,
-  buildCleanBackgroundCanvas,
+  buildCurvedRibbonEraseCanvas,
   captureBandBuffer,
   computeCharDiffWindow,
   computeTightSymbolBBoxFromBuf,
@@ -18,9 +20,11 @@ import {
   median,
   renderCalibratedFallbackGlyph,
   rgbDist,
+  VALID_GLYPH_CHAR_RE,
   type BBox,
   type CloneRenderOptions,
   type CloneRenderResult,
+  type FallbackFontChoice,
   type GlyphBank,
   type HarvestedGlyph,
   type OcrLineInfo,
@@ -28,6 +32,19 @@ import {
   type OcrWordInfo,
   type TargetStyleSignature,
 } from './cloneTextHelpers';
+import {
+  buildDewarpedOcrCanvas,
+  createFlatCurve,
+  detectGlobalSkewAngle,
+  estimateLineCurveFromBuf,
+  getCurveAngleDeg,
+  refineLineCurveFromSymbols,
+  resolveEffectiveCurve,
+  rotateCanvasWithPaperBg,
+  type LineCurve,
+} from './curveDeskew';
+
+export { detectGlobalSkewAngle, getCurveAngleDeg, rotateCanvasWithPaperBg };
 
 export type {
   BBox,
@@ -36,11 +53,12 @@ export type {
   FallbackFontChoice,
   GlyphBank,
   HarvestedGlyph,
+  LineCurve,
   OcrLineInfo,
   OcrSymbolInfo,
   OcrWordInfo,
   TargetStyleSignature,
-} from './cloneTextHelpers';
+};
 
 export interface ContextScanResult {
   bank: GlyphBank;
@@ -57,12 +75,15 @@ export interface LineRenderCache {
   lastDirtyWidth: number;
   origStripCanvas: HTMLCanvasElement;
   cleanBgCanvas: HTMLCanvasElement;
+  cleanBgCurveKey: string;
+  sourceCanvas: HTMLCanvasElement;
   reusableTargetCanvas: HTMLCanvasElement;
   symMap: Array<OcrSymbolInfo | null>;
 }
 
 export interface ClonedPatchResult {
   pngDataUrl: string;
+  erasePngDataUrl: string;
   widthPx: number;
   heightPx: number;
   bbox: BBox;
@@ -130,10 +151,10 @@ function buildStyleBucketKey(char: string, style: TargetStyleSignature): string 
 
 /**
  * Create a reusable local OCR session that:
- *  - Pre-warms ONE Tesseract worker lazily without running full-page OCR
- *  - Scans only a tight horizontal context band when the user drags a box
- *  - Uses ONE getImageData() readback per band + early stop + yields
- *  - Caches scanned bands per revision
+ *  - Pre-warms ONE Tesseract worker lazily without scanning the full page
+ *  - Estimates strip curvature + dewarps via column shear BEFORE OCR (< 15ms)
+ *  - Maps detected symbols cleanly back to curved source coordinates
+ *  - Harvests guarded monochrome ASCII sprites via ONE getImageData() readback
  */
 export function createOcrSession(): CloneOcrSession {
   let workerPromise: Promise<Tesseract.Worker> | null = null;
@@ -201,50 +222,66 @@ export function createOcrSession(): CloneOcrSession {
     let bgRgb: [number, number, number] = [255, 255, 255];
     let inkRgb: [number, number, number] = [24, 24, 27];
     let isDarkInk = true;
-    let strokeWidth = Math.max(1.4, (targetRegion.y1 - targetRegion.y0) * 0.085);
+    const boxH = Math.max(8, targetRegion.y1 - targetRegion.y0);
+    let strokeWidth = Math.max(1.4, boxH * 0.085);
+    let lineCurve = createFlatCurve(
+      (targetRegion.x0 + targetRegion.x1) / 2,
+      targetRegion.y0 + boxH * 0.78,
+      Math.max(8, boxH * 0.72),
+    );
 
     if (srcCtx) {
-      const buf = captureBandBuffer(srcCtx, targetRegion.y0 - 4, targetRegion.y1 + 4);
+      const buf = captureBandBuffer(srcCtx, targetRegion.y0 - 24, targetRegion.y1 + 24);
       const sampled = estimateInkAndBgFromBuf(buf, targetRegion);
       bgRgb = sampled.bgRgb;
       inkRgb = sampled.inkRgb;
       isDarkInk = sampled.isDarkInk;
 
-      // Measure horizontal run thickness from center slice inside dragged rect
+      const maxD = Math.max(
+        42,
+        rgbDist(inkRgb[0], inkRgb[1], inkRgb[2], bgRgb[0], bgRgb[1], bgRgb[2]),
+      );
+      lineCurve = estimateLineCurveFromBuf(buf, targetRegion, bgRgb, maxD);
+
       const sx0 = clamp(Math.floor(targetRegion.x0), 0, buf.width);
       const sx1 = clamp(Math.ceil(targetRegion.x1), sx0, buf.width);
       const sy0 = clamp(
-        Math.floor(targetRegion.y0 + (targetRegion.y1 - targetRegion.y0) * 0.3),
+        Math.floor(targetRegion.y0 + boxH * 0.3),
         buf.originY,
         buf.originY + buf.height - 1,
       );
       const sy1 = clamp(
-        Math.ceil(targetRegion.y0 + (targetRegion.y1 - targetRegion.y0) * 0.7),
+        Math.ceil(targetRegion.y0 + boxH * 0.7),
         sy0 + 1,
         buf.originY + buf.height,
       );
-      const maxD = Math.max(42, rgbDist(inkRgb[0], inkRgb[1], inkRgb[2], bgRgb[0], bgRgb[1], bgRgb[2]));
       const runs: number[] = [];
       for (let py = sy0; py < sy1; py++) {
         const rowOff = (py - buf.originY) * buf.width;
         let run = 0;
         for (let px = sx0; px < sx1; px++) {
           const i = (rowOff + px) * 4;
-          const d = rgbDist(buf.data[i], buf.data[i + 1], buf.data[i + 2], bgRgb[0], bgRgb[1], bgRgb[2]);
+          const d = rgbDist(
+            buf.data[i],
+            buf.data[i + 1],
+            buf.data[i + 2],
+            bgRgb[0],
+            bgRgb[1],
+            bgRgb[2],
+          );
           if (d >= maxD * 0.45) {
             run += 1;
           } else if (run > 0) {
-            if (run < (targetRegion.y1 - targetRegion.y0) * 0.6) runs.push(run);
+            if (run < boxH * 0.6) runs.push(run);
             run = 0;
           }
         }
-        if (run > 0 && run < (targetRegion.y1 - targetRegion.y0) * 0.6) runs.push(run);
+        if (run > 0 && run < boxH * 0.6) runs.push(run);
       }
       if (runs.length > 0) strokeWidth = median(runs);
     }
 
-    const boxH = Math.max(8, targetRegion.y1 - targetRegion.y0);
-    const lineHeight = Math.max(8, boxH * 0.72);
+    const lineHeight = Math.max(8, lineCurve.lineHeight);
     const capHeight = lineHeight;
     const normalizedStroke = strokeWidth / Math.max(1, lineHeight);
     const refStyle = cachedBank?.lines[0]?.style;
@@ -259,7 +296,7 @@ export function createOcrSession(): CloneOcrSession {
         isDarkInk,
         lineHeight,
         capHeight,
-        baselineY: targetRegion.y0 + boxH * 0.78,
+        baselineY: lineCurve.evalY((targetRegion.x0 + targetRegion.x1) / 2),
         strokeWidth,
         normalizedStroke,
         isBold: normalizedStroke >= 0.11,
@@ -269,6 +306,8 @@ export function createOcrSession(): CloneOcrSession {
         blurRadius: refStyle?.blurRadius ?? 0.28,
         detectedFont: refStyle?.detectedFont ?? 'sans',
       },
+      curve: lineCurve,
+      lowConfidenceWordCount: 0,
       words: [],
       symbols: [],
     };
@@ -288,7 +327,6 @@ export function createOcrSession(): CloneOcrSession {
       cachedRevision = revision;
     }
 
-    // Instant cache hit if an already-scanned band covers targetRegion (+16px pad)
     const padReqY0 = Math.max(0, targetRegion.y0 - 16);
     const padReqY1 = Math.min(sourceCanvas.height, targetRegion.y1 + 16);
     const existingBand = cachedBands.find(
@@ -325,15 +363,37 @@ export function createOcrSession(): CloneOcrSession {
     }
 
     // Tight horizontal context band: full width x max(300px, dragHeight + 220px)
-    const desiredBandH = Math.max(300, Math.round(targetRegion.y1 - targetRegion.y0 + 220));
+    const desiredBandH = Math.max(
+      300,
+      Math.round(targetRegion.y1 - targetRegion.y0 + 220),
+    );
     const centerY = (targetRegion.y0 + targetRegion.y1) / 2;
     let bandY0 = Math.max(0, Math.round(centerY - desiredBandH / 2));
     const bandY1 = Math.min(sourceCanvas.height, bandY0 + desiredBandH);
     bandY0 = Math.max(0, bandY1 - desiredBandH);
-    const bandW = sourceCanvas.width;
-    const bandH = Math.max(1, bandY1 - bandY0);
 
-    // Downscale temp band copy (max 1100px on mobile/low-memory, 1300px desktop) so OCR stays fast and memory-safe
+    // SINGLE getImageData readback used for pre-OCR curve fit, dewarping, and glyph harvesting
+    const tCurveStart = performance.now();
+    const bandBuf = captureBandBuffer(srcCtx, bandY0, bandY1);
+    const targetSample = estimateInkAndBgFromBuf(bandBuf, targetRegion);
+    const targetMaxDist = Math.max(
+      42,
+      rgbDist(
+        targetSample.inkRgb[0],
+        targetSample.inkRgb[1],
+        targetSample.inkRgb[2],
+        targetSample.bgRgb[0],
+        targetSample.bgRgb[1],
+        targetSample.bgRgb[2],
+      ),
+    );
+    const preCurve = estimateLineCurveFromBuf(
+      bandBuf,
+      targetRegion,
+      targetSample.bgRgb,
+      targetMaxDist,
+    );
+
     const devMem =
       typeof navigator !== 'undefined'
         ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
@@ -342,39 +402,25 @@ export function createOcrSession(): CloneOcrSession {
       (typeof window !== 'undefined' && window.innerWidth < 768) ||
       (devMem !== undefined && devMem <= 4);
     const maxOcrW = isMobileOrLowMem ? 1100 : 1300;
-    const ocrW = bandW > maxOcrW ? maxOcrW : bandW;
-    const ocrH = Math.max(1, Math.round((bandH * ocrW) / Math.max(1, bandW)));
-    const scaleXToSrc = bandW / ocrW;
-    const scaleYToSrc = bandH / ocrH;
+    const targetCenterX = (targetRegion.x0 + targetRegion.x1) / 2;
 
-    const ocrCanvas = document.createElement('canvas');
-    ocrCanvas.width = ocrW;
-    ocrCanvas.height = ocrH;
-    const oCtx = ocrCanvas.getContext('2d', { willReadFrequently: true });
-    if (oCtx) {
-      oCtx.imageSmoothingEnabled = true;
-      oCtx.imageSmoothingQuality = 'high';
-      oCtx.drawImage(sourceCanvas, 0, bandY0, bandW, bandH, 0, 0, ocrW, ocrH);
-
-      // Auto-invert dark-mode bands on temporary ocrCanvas only so Tesseract reads white/muted text cleanly
-      const ocrImg = oCtx.getImageData(0, 0, ocrW, ocrH);
-      const od = ocrImg.data;
-      let lumSum = 0;
-      let lumSamples = 0;
-      for (let p = 0; p < od.length; p += 32) {
-        if (od[p + 3] < 128) continue;
-        lumSum += 0.299 * od[p] + 0.587 * od[p + 1] + 0.114 * od[p + 2];
-        lumSamples += 1;
-      }
-      if (lumSamples > 0 && lumSum / lumSamples < 115) {
-        for (let p = 0; p < od.length; p += 4) {
-          od[p] = 255 - od[p];
-          od[p + 1] = 255 - od[p + 1];
-          od[p + 2] = 255 - od[p + 2];
-        }
-        oCtx.putImageData(ocrImg, 0, 0);
-      }
-    }
+    const dewarped = buildDewarpedOcrCanvas({
+      bandBuf,
+      curve: preCurve,
+      refCenterX: targetCenterX,
+      maxOcrW,
+      bgRgb: targetSample.bgRgb,
+    });
+    const dewarpMs = performance.now() - tCurveStart;
+    const {
+      canvas: ocrCanvas,
+      ocrW,
+      ocrH,
+      scaleXToSrc,
+      scaleYToSrc,
+      refY,
+      maxAbsShift,
+    } = dewarped;
 
     const tOcrStart = performance.now();
     let result: Tesseract.RecognizeResult;
@@ -390,9 +436,20 @@ export function createOcrSession(): CloneOcrSession {
       throw new DOMException('OCR scan aborted', 'AbortError');
     }
 
-    // SINGLE getImageData readback for the entire band
+    const unmapOcrBox = (ox0: number, oy0: number, ox1: number, oy1: number): BBox => {
+      const sx0 = ox0 * scaleXToSrc;
+      const sx1 = ox1 * scaleXToSrc;
+      const midX = (sx0 + sx1) / 2;
+      const shiftY = maxAbsShift >= 0.5 ? preCurve.evalY(midX) - refY : 0;
+      return {
+        x0: sx0,
+        y0: bandY0 + oy0 * scaleYToSrc + shiftY,
+        x1: sx1,
+        y1: bandY0 + oy1 * scaleYToSrc + shiftY,
+      };
+    };
+
     const tHarvestStart = performance.now();
-    const bandBuf = captureBandBuffer(srcCtx, bandY0, bandY1);
     const glyphs = new Map<string, HarvestedGlyph[]>();
     const styleCounts = new Map<string, number>();
     const lines: OcrLineInfo[] = [];
@@ -404,13 +461,13 @@ export function createOcrSession(): CloneOcrSession {
     for (const block of blocks) {
       for (const para of block.paragraphs ?? []) {
         for (const rawLine of para.lines ?? []) {
-          const lineBBox: BBox = {
-            x0: rawLine.bbox.x0 * scaleXToSrc,
-            y0: bandY0 + rawLine.bbox.y0 * scaleYToSrc,
-            x1: rawLine.bbox.x1 * scaleXToSrc,
-            y1: bandY0 + rawLine.bbox.y1 * scaleYToSrc,
-          };
-          const approxEst = estimateInkAndBgFromBuf(bandBuf, lineBBox);
+          const fallbackLineBBox = unmapOcrBox(
+            rawLine.bbox.x0,
+            rawLine.bbox.y0,
+            rawLine.bbox.x1,
+            rawLine.bbox.y1,
+          );
+          const approxEst = estimateInkAndBgFromBuf(bandBuf, fallbackLineBBox);
           const approxMaxDist = Math.max(
             42,
             rgbDist(
@@ -443,17 +500,18 @@ export function createOcrSession(): CloneOcrSession {
               const symText = sym.text ?? '';
               if (!symText || symText.trim().length === 0) continue;
 
-              const sx0 = sym.bbox.x0 * scaleXToSrc;
-              const sy0 = bandY0 + sym.bbox.y0 * scaleYToSrc;
-              const sx1 = sym.bbox.x1 * scaleXToSrc;
-              const sy1 = bandY0 + sym.bbox.y1 * scaleYToSrc;
-              const rawBBox: BBox = { x0: sx0, y0: sy0, x1: sx1, y1: sy1 };
-              const symW = Math.max(1, sx1 - sx0);
+              const rawBBox = unmapOcrBox(
+                sym.bbox.x0,
+                sym.bbox.y0,
+                sym.bbox.x1,
+                sym.bbox.y1,
+              );
+              const symW = Math.max(1, rawBBox.x1 - rawBBox.x0);
 
               let adv = symW * 1.06;
               if (sIdx + 1 < sortedSyms.length) {
                 const nextX0 = sortedSyms[sIdx + 1].bbox.x0 * scaleXToSrc;
-                const diff = nextX0 - sx0;
+                const diff = nextX0 - rawBBox.x0;
                 if (diff > symW * 0.45 && diff < symW * 2.5) adv = diff;
               }
 
@@ -485,12 +543,12 @@ export function createOcrSession(): CloneOcrSession {
             words.push({
               text: cleanWordText,
               confidence: rawWord.confidence ?? 0,
-              bbox: {
-                x0: rawWord.bbox.x0 * scaleXToSrc,
-                y0: bandY0 + rawWord.bbox.y0 * scaleYToSrc,
-                x1: rawWord.bbox.x1 * scaleXToSrc,
-                y1: bandY0 + rawWord.bbox.y1 * scaleYToSrc,
-              },
+              bbox: unmapOcrBox(
+                rawWord.bbox.x0,
+                rawWord.bbox.y0,
+                rawWord.bbox.x1,
+                rawWord.bbox.y1,
+              ),
               tightBBox: tightWordBox,
               symbols: wordSyms,
             });
@@ -499,13 +557,25 @@ export function createOcrSession(): CloneOcrSession {
           const lineText = words.map((w) => w.text).join(' ').trim();
           if (!lineText || lineSymbols.length === 0) continue;
 
+          const lineBBox: BBox = {
+            x0: Math.min(...words.map((w) => w.tightBBox.x0)),
+            y0: Math.min(...words.map((w) => w.tightBBox.y0)),
+            x1: Math.max(...words.map((w) => w.tightBBox.x1)),
+            y1: Math.max(...words.map((w) => w.tightBBox.y1)),
+          };
+
           const lineId = `band-${bandY0}-line-${lineCounter++}`;
           const lineCenterY = (lineBBox.y0 + lineBBox.y1) / 2;
+          const rawLineCenterX = (lineBBox.x0 + lineBBox.x1) / 2;
+          const fallbackShift =
+            maxAbsShift >= 0.5 ? preCurve.evalY(rawLineCenterX) - refY : 0;
           const fallbackBaseY =
             rawLine.baseline &&
             Number.isFinite(rawLine.baseline.y0) &&
             Number.isFinite(rawLine.baseline.y1)
-              ? bandY0 + ((rawLine.baseline.y0 + rawLine.baseline.y1) / 2) * scaleYToSrc
+              ? bandY0 +
+                ((rawLine.baseline.y0 + rawLine.baseline.y1) / 2) * scaleYToSrc +
+                fallbackShift
               : undefined;
 
           const style = analyzeTargetLineStyleFromBuf(
@@ -516,9 +586,29 @@ export function createOcrSession(): CloneOcrSession {
             fallbackBaseY,
           );
 
-          // Early-stop harvest: keep at most 3 clean samples per (char, styleBucket)
+          const isNearDraggedBand =
+            lineBBox.y0 <= targetRegion.y1 + 14 &&
+            lineBBox.y1 >= targetRegion.y0 - 14;
+          const linePreCurve = isNearDraggedBand
+            ? preCurve
+            : estimateLineCurveFromBuf(
+                bandBuf,
+                lineBBox,
+                approxEst.bgRgb,
+                approxMaxDist,
+              );
+          const refinedCurve = refineLineCurveFromSymbols({
+            preCurve: linePreCurve,
+            symbols: lineSymbols,
+            lineBBox,
+            lineHeight: style.lineHeight,
+            capHeight: style.capHeight,
+          });
+          style.baselineY = refinedCurve.evalY(rawLineCenterX);
+
+          // Early-stop ASCII harvest with strict confidence, aspect, and multi-component guards
           for (const sym of lineSymbols) {
-            if (sym.confidence < 75 || sym.text.trim().length !== 1) continue;
+            if (sym.confidence < 78 || !VALID_GLYPH_CHAR_RE.test(sym.text)) continue;
             const sKey = buildStyleBucketKey(sym.text, style);
             const countSoFar = styleCounts.get(sKey) ?? 0;
             if (countSoFar >= 3) continue;
@@ -529,6 +619,7 @@ export function createOcrSession(): CloneOcrSession {
               style,
               lineId,
               lineCenterY,
+              refinedCurve,
             );
             if (!glyph) continue;
 
@@ -551,6 +642,8 @@ export function createOcrSession(): CloneOcrSession {
             text: lineText,
             bbox: lineBBox,
             style,
+            curve: refinedCurve,
+            lowConfidenceWordCount: words.filter((w) => w.confidence < 45).length,
             words,
             symbols: lineSymbols,
           });
@@ -562,8 +655,12 @@ export function createOcrSession(): CloneOcrSession {
     console.debug('[DropBench CloneText]', {
       bandY: [bandY0, bandY1],
       ocrSize: [ocrW, ocrH],
+      dewarpMs: Math.round(dewarpMs),
       ocrMs: Math.round(ocrMs),
       harvestMs: Math.round(harvestMs),
+      preCurveAngleDeg: Number(
+        getCurveAngleDeg(preCurve, targetRegion.x0, targetRegion.x1).toFixed(2),
+      ),
       lines: lines.length,
     });
 
@@ -672,6 +769,7 @@ export function findLineInRegion(
         id: `${bestLine.id}-sub-${Math.round(subBox.x0)}`,
         text: selectedWords.map((w) => w.text).join(' '),
         bbox: subBox,
+        lowConfidenceWordCount: selectedWords.filter((w) => w.confidence < 45).length,
         words: selectedWords,
         symbols: subSyms,
       };
@@ -685,6 +783,11 @@ export function findLineInRegion(
 
   const boxH = Math.max(8, region.y1 - region.y0);
   const lh = Math.max(8, boxH * 0.72);
+  const fallbackCurve = createFlatCurve(
+    (region.x0 + region.x1) / 2,
+    region.y0 + boxH * 0.78,
+    lh,
+  );
   return {
     id: `manual-${Math.round(region.x0)}-${Math.round(region.y0)}`,
     text: '',
@@ -705,6 +808,8 @@ export function findLineInRegion(
       blurRadius: 0.28,
       detectedFont: 'sans',
     },
+    curve: fallbackCurve,
+    lowConfidenceWordCount: 0,
     words: [],
     symbols: [],
   };
@@ -764,7 +869,7 @@ function selectStyleMatchedGlyphs(
   targetLine: OcrLineInfo,
   ch: string,
 ): HarvestedGlyph[] {
-  if (!bank) return [];
+  if (!bank || !VALID_GLYPH_CHAR_RE.test(ch)) return [];
   const pool = bank.glyphs.get(ch);
   if (!pool || pool.length === 0) return [];
 
@@ -773,13 +878,19 @@ function selectStyleMatchedGlyphs(
 
   const passed: HarvestedGlyph[] = [];
   for (const g of pool) {
-    // Gate 1: Confidence >= 75
-    if (g.confidence < 75) continue;
-    // Gate 2: Ink Color Euclidean distance <= 55 (kills wrong-color logo glyphs)
-    if (rgbDist(g.sourceInkRgb[0], g.sourceInkRgb[1], g.sourceInkRgb[2], targetStyle.inkRgb[0], targetStyle.inkRgb[1], targetStyle.inkRgb[2]) > 55) {
+    if (g.confidence < 78) continue;
+    if (
+      rgbDist(
+        g.sourceInkRgb[0],
+        g.sourceInkRgb[1],
+        g.sourceInkRgb[2],
+        targetStyle.inkRgb[0],
+        targetStyle.inkRgb[1],
+        targetStyle.inkRgb[2],
+      ) > 55
+    ) {
       continue;
     }
-    // Gate 3: Line height within ±16%
     if (
       Math.abs(g.sourceLineHeight - targetStyle.lineHeight) /
         Math.max(1, targetStyle.lineHeight) >
@@ -787,7 +898,6 @@ function selectStyleMatchedGlyphs(
     ) {
       continue;
     }
-    // Gate 4: Stroke weight ratio within ±25% (blocks thin chars on bold headings)
     if (
       Math.abs(g.sourceStrokeRatio - targetStyle.normalizedStroke) /
         Math.max(0.03, targetStyle.normalizedStroke) >
@@ -800,7 +910,6 @@ function selectStyleMatchedGlyphs(
 
   if (passed.length === 0) return [];
 
-  // Rank: (a) same line first, (b) closest Y proximity & size, (c) confidence
   passed.sort((a, b) => {
     const aSame = a.lineId === targetLine.id ? 0 : 1;
     const bSame = b.lineId === targetLine.id ? 0 : 1;
@@ -821,8 +930,8 @@ function selectStyleMatchedGlyphs(
 }
 
 /**
- * Pre-compute the clean background patch + untouched pixel snapshot ONCE per
- * line selection so every keystroke composites in < 5ms.
+ * Pre-compute the curved background slab & untouched strip snapshot ONCE per
+ * line selection so every keystroke composites in < 3ms.
  */
 export function prepareLineRenderCache(
   sourceCanvas: HTMLCanvasElement,
@@ -830,8 +939,6 @@ export function prepareLineRenderCache(
   maxExtendRightX?: number,
 ): LineRenderCache {
   const originX = Math.max(0, Math.floor(line.bbox.x0 - 4));
-  const originY = Math.max(0, Math.floor(line.bbox.y0 - 6));
-  const bottomY = Math.min(sourceCanvas.height, Math.ceil(line.bbox.y1 + 6));
   const rightCap =
     maxExtendRightX !== undefined
       ? Math.min(sourceCanvas.width, Math.ceil(maxExtendRightX))
@@ -841,6 +948,22 @@ export function prepareLineRenderCache(
   );
   const rightEdge = Math.min(rightCap, maxWidthNeed);
   const stripWidth = Math.max(8, rightEdge - originX);
+
+  // Account for full vertical envelope of a tilted/bowed curve plus tilt adjustments
+  const curve = line.curve;
+  const extraTiltSlack = Math.max(10, Math.round(stripWidth * Math.tan((6 * Math.PI) / 180) * 0.45));
+  const padTop = Math.max(6, Math.round(curve.lineHeight * 0.28)) + extraTiltSlack;
+  const padBot = Math.max(6, Math.round(curve.lineHeight * 0.28)) + extraTiltSlack;
+  let minCurveTop = line.bbox.y0 - 6;
+  let maxCurveBot = line.bbox.y1 + 6;
+  for (let x = originX; x <= rightEdge; x += 16) {
+    const by = curve.evalY(x);
+    if (by - curve.ascent - padTop < minCurveTop) minCurveTop = by - curve.ascent - padTop;
+    if (by + curve.descent + padBot > maxCurveBot) maxCurveBot = by + curve.descent + padBot;
+  }
+
+  const originY = Math.max(0, Math.floor(minCurveTop));
+  const bottomY = Math.min(sourceCanvas.height, Math.ceil(maxCurveBot));
   const stripHeight = Math.max(8, bottomY - originY);
 
   const origStripCanvas = document.createElement('canvas');
@@ -861,17 +984,15 @@ export function prepareLineRenderCache(
     );
   }
 
-  // Bilinear edge-interpolated background computed ONCE for this strip
-  const cleanBgCanvas = buildCleanBackgroundCanvas(
+  const cleanBgCanvas = buildCurvedRibbonEraseCanvas({
     sourceCanvas,
-    {
-      x0: originX,
-      y0: originY,
-      x1: originX + stripWidth,
-      y1: originY + stripHeight,
-    },
-    line.style.bgRgb,
-  );
+    originX,
+    originY,
+    stripWidth,
+    stripHeight,
+    curve,
+    knownBgRgb: line.style.bgRgb,
+  });
 
   const reusableTargetCanvas = document.createElement('canvas');
   reusableTargetCanvas.width = stripWidth;
@@ -886,6 +1007,8 @@ export function prepareLineRenderCache(
     lastDirtyWidth: Math.min(stripWidth, Math.max(8, Math.ceil(line.bbox.x1 + 2 - originX))),
     origStripCanvas,
     cleanBgCanvas,
+    cleanBgCurveKey: '1:0.00',
+    sourceCanvas,
     reusableTargetCanvas,
     symMap: buildCharSymbolMap(line),
   };
@@ -898,15 +1021,36 @@ function compositeIntoReusableStrip(
   opts: CloneRenderOptions = {},
 ): {
   usedWidthPx: number;
+  origLineWidth: number;
+  effCurve: LineCurve;
   result: CloneRenderResult;
 } {
-  const { line, originX, originY, stripWidth, stripHeight, origStripCanvas, cleanBgCanvas, reusableTargetCanvas, symMap } = cache;
+  const {
+    line,
+    originX,
+    originY,
+    stripWidth,
+    stripHeight,
+    origStripCanvas,
+    reusableTargetCanvas,
+    symMap,
+  } = cache;
   const rCtx = reusableTargetCanvas.getContext('2d', { willReadFrequently: true });
   const origLineWidth = Math.max(8, Math.ceil(line.bbox.x1 + 2 - originX));
+  const followCurve = opts.followCurve ?? true;
+  const tiltDeg = opts.tiltDeg ?? 0;
+  const effCurve = resolveEffectiveCurve(
+    line.curve,
+    line.bbox.x0,
+    followCurve,
+    tiltDeg,
+  );
 
   if (!rCtx) {
     return {
       usedWidthPx: origLineWidth,
+      origLineWidth,
+      effCurve,
       result: {
         clonedCount: 0,
         fallbackCount: 0,
@@ -914,6 +1058,22 @@ function compositeIntoReusableStrip(
         dirtyBBox: { ...line.bbox },
       },
     };
+  }
+
+  const desiredCurveKey = `${followCurve ? 1 : 0}:${tiltDeg.toFixed(2)}`;
+  if (desiredCurveKey !== cache.cleanBgCurveKey) {
+    cache.cleanBgCanvas.width = 0;
+    cache.cleanBgCanvas.height = 0;
+    cache.cleanBgCanvas = buildCurvedRibbonEraseCanvas({
+      sourceCanvas: cache.sourceCanvas,
+      originX,
+      originY,
+      stripWidth,
+      stripHeight,
+      curve: effCurve,
+      knownBgRgb: line.style.bgRgb,
+    });
+    cache.cleanBgCurveKey = desiredCurveKey;
   }
 
   const style = line.style;
@@ -930,7 +1090,9 @@ function compositeIntoReusableStrip(
   const hasStyleShift =
     Math.abs(trackingPx) > 0.01 ||
     Math.abs(baselineShiftPx) > 0.01 ||
-    Math.abs(extraSoftnessPx) > 0.01;
+    Math.abs(extraSoftnessPx) > 0.01 ||
+    !followCurve ||
+    Math.abs(tiltDeg) > 0.02;
 
   rCtx.clearRect(0, 0, stripWidth, stripHeight);
   rCtx.drawImage(origStripCanvas, 0, 0);
@@ -938,6 +1100,8 @@ function compositeIntoReusableStrip(
   if (!isEmptySynth && editedText === line.text && !hasStyleShift) {
     return {
       usedWidthPx: origLineWidth,
+      origLineWidth,
+      effCurve,
       result: {
         clonedCount: 0,
         fallbackCount: 0,
@@ -947,7 +1111,6 @@ function compositeIntoReusableStrip(
     };
   }
 
-  const effBaselineY = style.baselineY + baselineShiftPx;
   const totalBlur = clamp(style.blurRadius + extraSoftnessPx, 0, 1.5);
 
   let prefixLen = 0;
@@ -960,7 +1123,6 @@ function compositeIntoReusableStrip(
     origSuffixStart = diff.origSuffixStart;
     editSuffixStart = diff.editSuffixStart;
 
-    // Never split a merged ligature symbol mid-character
     while (
       prefixLen > 0 &&
       prefixLen < line.text.length &&
@@ -972,7 +1134,6 @@ function compositeIntoReusableStrip(
     if (origSuffixStart < prefixLen) origSuffixStart = prefixLen;
     if (editSuffixStart < prefixLen) editSuffixStart = prefixLen;
 
-    // If diff stops cleanly on a matching word space, keep word space in middle and start suffix on the next word's first ink edge
     if (
       origSuffixStart < line.text.length &&
       line.text[origSuffixStart] === ' ' &&
@@ -991,7 +1152,6 @@ function compositeIntoReusableStrip(
     }
   }
 
-  // Compute exact untouched prefix pixel cutoff (`prefixEndCanvasX`)
   let prefixEndCanvasX = line.bbox.x0;
   let cursorX = line.bbox.x0;
 
@@ -1056,28 +1216,71 @@ function compositeIntoReusableStrip(
       ? Math.min(originX + stripWidth, opts.maxRightX)
       : originX + stripWidth;
 
-  // Pre-measure / collect middle glyphs so we only erase `[localEraseStartX .. endLocalX]`
   const middleSegment = editedText.slice(prefixLen, editSuffixStart);
   const usedCounts = new Map<string, number>();
   let clonedCount = 0;
   let fallbackCount = 0;
 
-  interface PlannedDraw {
-    kind: 'space' | 'glyph' | 'fallback';
-    x: number;
-    y: number;
+  interface PlannedCurvedDraw {
+    kind: 'glyph' | 'fallback';
+    cx: number;
+    by: number;
     w: number;
     h: number;
-    canvas?: HTMLCanvasElement;
+    baseOffset: number;
+    angle: number;
+    canvas: HTMLCanvasElement;
     disposeCanvas?: boolean;
   }
-  const draws: PlannedDraw[] = [];
+  const draws: PlannedCurvedDraw[] = [];
 
-  for (let i = 0; i < middleSegment.length; i++) {
+  for (let i = 0; i < middleSegment.length; ) {
     if (cursorX >= maxRightCanvasX) break;
     const ch = middleSegment[i];
+
     if (ch === ' ') {
-      cursorX += style.wordGap + trackingPx;
+      const angle = effCurve.evalAngle(cursorX);
+      cursorX += (style.wordGap + trackingPx) * Math.cos(angle);
+      i += 1;
+      continue;
+    }
+
+    // Batch contiguous non-ASCII code points (e.g. Hindi/Devanagari) so script shaping & vowel signs attach cleanly
+    if (ch.charCodeAt(0) > 127) {
+      let endIdx = i + 1;
+      while (
+        endIdx < middleSegment.length &&
+        middleSegment.charCodeAt(endIdx) > 127
+      ) {
+        endIdx += 1;
+      }
+      const runText = middleSegment.slice(i, endIdx);
+      const fb = renderCalibratedFallbackGlyph({
+        char: runText,
+        capHeightPx: style.capHeight,
+        inkRgb: style.inkRgb,
+        isBold: style.isBold,
+        strokeWidth: style.strokeWidth,
+        blurRadius: totalBlur,
+        fontChoice,
+      });
+      const angle = effCurve.evalAngle(cursorX + fb.inkWidth / 2);
+      const by =
+        effCurve.evalY(cursorX + fb.inkWidth / 2) + baselineShiftPx - originY;
+      draws.push({
+        kind: 'fallback',
+        cx: cursorX + fb.inkWidth / 2 - originX,
+        by,
+        w: fb.inkWidth,
+        h: fb.inkHeight,
+        baseOffset: fb.baselineOffset,
+        angle,
+        canvas: fb.canvas,
+        disposeCanvas: true,
+      });
+      cursorX += (fb.inkWidth + style.charGap + trackingPx) * Math.cos(angle);
+      fallbackCount += [...runText].length;
+      i = endIdx;
       continue;
     }
 
@@ -1096,19 +1299,23 @@ function compositeIntoReusableStrip(
       );
       const drawW = glyph.inkWidth * scale;
       const drawH = glyph.inkHeight * scale;
-      const destTopY = effBaselineY + glyph.baselineOffset * scale - drawH;
+      const centerCanvasX = cursorX + drawW / 2;
+      const angle = effCurve.evalAngle(centerCanvasX);
+      const by = effCurve.evalY(centerCanvasX) + baselineShiftPx - originY;
       const tinted = getTintedGlyphCanvas(glyph, style.inkRgb);
 
       draws.push({
         kind: 'glyph',
-        x: Math.round(cursorX - originX),
-        y: Math.round(destTopY - originY),
-        w: Math.max(1, Math.round(drawW)),
-        h: Math.max(1, Math.round(drawH)),
+        cx: centerCanvasX - originX,
+        by,
+        w: Math.max(1, drawW),
+        h: Math.max(1, drawH),
+        baseOffset: glyph.baselineOffset * scale,
+        angle,
         canvas: tinted,
       });
 
-      cursorX += drawW + style.charGap + trackingPx;
+      cursorX += (drawW + style.charGap + trackingPx) * Math.cos(angle);
       clonedCount += 1;
     } else {
       const fb = renderCalibratedFallbackGlyph({
@@ -1120,40 +1327,43 @@ function compositeIntoReusableStrip(
         blurRadius: totalBlur,
         fontChoice,
       });
+      const centerCanvasX = cursorX + fb.inkWidth / 2;
+      const angle = effCurve.evalAngle(centerCanvasX);
+      const by = effCurve.evalY(centerCanvasX) + baselineShiftPx - originY;
 
-      const destTopY = effBaselineY + fb.baselineOffset - fb.inkHeight;
       draws.push({
         kind: 'fallback',
-        x: Math.round(cursorX - originX),
-        y: Math.round(destTopY - originY),
+        cx: centerCanvasX - originX,
+        by,
         w: fb.inkWidth,
         h: fb.inkHeight,
+        baseOffset: fb.baselineOffset,
+        angle,
         canvas: fb.canvas,
         disposeCanvas: true,
       });
 
-      cursorX += fb.inkWidth + style.charGap + trackingPx;
+      cursorX += (fb.inkWidth + style.charGap + trackingPx) * Math.cos(angle);
       fallbackCount += 1;
     }
+    i += 1;
   }
 
   const endLocalX = Math.min(
     stripWidth,
-    Math.max(
-      origLineWidth,
-      Math.ceil(cursorX - originX + localSuffixW + 4),
-    ),
+    Math.max(origLineWidth, Math.ceil(cursorX - originX + localSuffixW + 4)),
   );
 
-  // Erase ONLY [localEraseStartX .. endLocalX] using pre-computed cleanBgCanvas (preserving all pixels to the right)
   const localEraseStartX = clamp(
     Math.ceil(prefixEndCanvasX + 0.5 - originX),
     0,
     endLocalX,
   );
+
+  // Paint curved-ribbon erase (`alpha = 0` outside ribbon so neighbor lines stay untouched)
   if (localEraseStartX < endLocalX) {
     rCtx.drawImage(
-      cleanBgCanvas,
+      cache.cleanBgCanvas,
       localEraseStartX,
       0,
       endLocalX - localEraseStartX,
@@ -1165,25 +1375,35 @@ function compositeIntoReusableStrip(
     );
   }
 
-  // Stamp middle glyphs strictly clipped inside [localEraseStartX .. endLocalX]
+  // Stamp curved glyphs & shifted suffix clipped horizontally to edit window
   rCtx.save();
   rCtx.beginPath();
   rCtx.rect(
     localEraseStartX,
     0,
-    Math.max(0, Math.min(endLocalX, Math.ceil(maxRightCanvasX - originX)) - localEraseStartX),
+    Math.max(
+      0,
+      Math.min(endLocalX, Math.ceil(maxRightCanvasX - originX)) - localEraseStartX,
+    ),
     stripHeight,
   );
   rCtx.clip();
 
   for (const item of draws) {
-    if (!item.canvas) continue;
     rCtx.save();
+    rCtx.translate(item.cx, item.by);
+    rCtx.rotate(item.angle);
     rCtx.globalCompositeOperation = style.isDarkInk ? 'multiply' : 'source-over';
     if (item.kind === 'glyph' && extraSoftnessPx > 0.05) {
       rCtx.filter = `blur(${extraSoftnessPx.toFixed(2)}px)`;
     }
-    rCtx.drawImage(item.canvas, item.x, item.y, item.w, item.h);
+    rCtx.drawImage(
+      item.canvas,
+      -item.w / 2,
+      item.baseOffset - item.h,
+      item.w,
+      item.h,
+    );
     rCtx.restore();
     if (item.disposeCanvas) {
       item.canvas.width = 0;
@@ -1191,26 +1411,53 @@ function compositeIntoReusableStrip(
     }
   }
 
-  // Stamp untouched suffix pixels shifted horizontally to cursorX
+  // 2px-slice curved suffix pixel shift (untouched trailing letters follow curve seamlessly)
   if (localSuffixW > 0 && cursorX < maxRightCanvasX) {
-    const destSuffixX = Math.round(cursorX - originX);
+    const origSuffixStartCanvasX = originX + localSuffixSrcX;
+    const shiftDx = cursorX - origSuffixStartCanvasX;
+    const padTop = Math.max(2, Math.round(line.curve.lineHeight * 0.14));
+    const padBot = Math.max(2, Math.round(line.curve.lineHeight * 0.16));
+
     rCtx.save();
     rCtx.globalCompositeOperation = 'source-over';
-    rCtx.drawImage(
-      origStripCanvas,
-      localSuffixSrcX,
-      0,
-      localSuffixW,
-      stripHeight,
-      destSuffixX,
-      0,
-      localSuffixW,
-      stripHeight,
-    );
+    for (let offset = 0; offset < localSuffixW; offset += 2) {
+      const sw = Math.min(2, localSuffixW - offset);
+      const sx = localSuffixSrcX + offset;
+      const srcCanvasX = originX + sx + sw / 2;
+      const dstCanvasX = srcCanvasX + shiftDx;
+      if (dstCanvasX - sw / 2 >= maxRightCanvasX) break;
+
+      const srcBaseY = line.curve.evalY(srcCanvasX);
+      const srcTopLocal = clamp(
+        Math.floor(srcBaseY - line.curve.ascent - padTop - originY),
+        0,
+        stripHeight - 1,
+      );
+      const srcBotLocal = clamp(
+        Math.ceil(srcBaseY + line.curve.descent + padBot - originY),
+        srcTopLocal + 1,
+        stripHeight,
+      );
+      const sliceH = srcBotLocal - srcTopLocal;
+      const dy = effCurve.evalY(dstCanvasX) + baselineShiftPx - srcBaseY;
+
+      rCtx.drawImage(
+        origStripCanvas,
+        sx,
+        srcTopLocal,
+        sw,
+        sliceH,
+        Math.round(sx + shiftDx),
+        Math.round(srcTopLocal + dy),
+        sw,
+        sliceH,
+      );
+    }
     rCtx.restore();
   }
 
   rCtx.restore();
+
   const weightTag = style.isBold ? ' bold' : '';
   let statsLabel = 'Original pixels untouched';
   if (clonedCount > 0 && fallbackCount > 0) {
@@ -1223,6 +1470,8 @@ function compositeIntoReusableStrip(
 
   return {
     usedWidthPx: Math.max(8, endLocalX),
+    origLineWidth,
+    effCurve,
     result: {
       clonedCount,
       fallbackCount,
@@ -1275,8 +1524,45 @@ export function renderLineCacheToCanvas(
   return result;
 }
 
+/** Mask pixels outside the curved ribbon union to alpha=0 so PDF Replace Region patches never clip neighbor lines. */
+function maskPatchCanvasToCurvedRibbon(
+  patchCtx: CanvasRenderingContext2D,
+  originX: number,
+  originY: number,
+  w: number,
+  h: number,
+  origCurve: LineCurve,
+  effCurve: LineCurve,
+  baselineShiftPx: number,
+): void {
+  const img = patchCtx.getImageData(0, 0, w, h);
+  const d = img.data;
+  const padTop = Math.max(4, Math.round(effCurve.lineHeight * 0.22));
+  const padBot = Math.max(4, Math.round(effCurve.lineHeight * 0.24));
+
+  for (let col = 0; col < w; col++) {
+    const gx = originX + col;
+    const oBase = origCurve.evalY(gx);
+    const eBase = effCurve.evalY(gx) + baselineShiftPx;
+    const topY = Math.min(oBase - origCurve.ascent, eBase - effCurve.ascent) - padTop;
+    const botY = Math.max(oBase + origCurve.descent, eBase + effCurve.descent) + padBot;
+    const keepMin = clamp(Math.floor(topY - originY), 0, h - 1);
+    const keepMax = clamp(Math.ceil(botY - originY), keepMin, h - 1);
+
+    for (let py = 0; py < keepMin; py++) {
+      d[(py * w + col) * 4 + 3] = 0;
+    }
+    for (let py = keepMax + 1; py < h; py++) {
+      d[(py * w + col) * 4 + 3] = 0;
+    }
+  }
+  patchCtx.putImageData(img, 0, 0);
+}
+
 /**
- * Fast cached composite into a cropped PNG data URL for PDF Replace Region (< 4ms).
+ * Fast cached composite into curve-masked PNGs for PDF Replace Region (< 4ms):
+ *   - `pngDataUrl`: edited line along curved ribbon (transparent outside curve)
+ *   - `erasePngDataUrl`: curved-ribbon clean background over original line extent
  */
 export function renderLineCacheToPatch(
   cache: LineRenderCache,
@@ -1284,17 +1570,13 @@ export function renderLineCacheToPatch(
   editedText: string,
   opts: CloneRenderOptions = {},
 ): ClonedPatchResult {
-  const { usedWidthPx, result } = compositeIntoReusableStrip(
-    cache,
-    bank,
-    editedText,
-    opts,
-  );
+  const { usedWidthPx, origLineWidth, effCurve, result } =
+    compositeIntoReusableStrip(cache, bank, editedText, opts);
 
   const cropCanvas = document.createElement('canvas');
   cropCanvas.width = usedWidthPx;
   cropCanvas.height = cache.stripHeight;
-  const cCtx = cropCanvas.getContext('2d');
+  const cCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
   if (cCtx) {
     cCtx.drawImage(
       cache.reusableTargetCanvas,
@@ -1307,13 +1589,47 @@ export function renderLineCacheToPatch(
       usedWidthPx,
       cache.stripHeight,
     );
+    maskPatchCanvasToCurvedRibbon(
+      cCtx,
+      cache.originX,
+      cache.originY,
+      usedWidthPx,
+      cache.stripHeight,
+      cache.line.curve,
+      effCurve,
+      opts.baselineShiftPx ?? 0,
+    );
   }
   const pngDataUrl = cropCanvas.toDataURL('image/png');
   cropCanvas.width = 0;
   cropCanvas.height = 0;
 
+  // Also emit curved-ribbon erase PNG for original position in case user drags overlay elsewhere
+  const eraseW = Math.min(usedWidthPx, origLineWidth);
+  const eraseCanvas = document.createElement('canvas');
+  eraseCanvas.width = eraseW;
+  eraseCanvas.height = cache.stripHeight;
+  const eCtx = eraseCanvas.getContext('2d');
+  if (eCtx) {
+    eCtx.drawImage(
+      cache.cleanBgCanvas,
+      0,
+      0,
+      eraseW,
+      cache.stripHeight,
+      0,
+      0,
+      eraseW,
+      cache.stripHeight,
+    );
+  }
+  const erasePngDataUrl = eraseCanvas.toDataURL('image/png');
+  eraseCanvas.width = 0;
+  eraseCanvas.height = 0;
+
   return {
     pngDataUrl,
+    erasePngDataUrl,
     widthPx: usedWidthPx,
     heightPx: cache.stripHeight,
     bbox: {

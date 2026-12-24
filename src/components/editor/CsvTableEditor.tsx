@@ -414,7 +414,7 @@ export const CsvTableEditor = forwardRef<EditorHandle, CsvTableEditorProps>(
                         colSpan={table.headers.length + 1}
                         className="px-4 py-8 text-center text-zinc-500 text-xs"
                       >
-                        No data rows. Click <span className="text-zinc-300">+ Row</span> to add one.
+                        No data rows. Use <span className="text-zinc-300">+ Row</span> to add one.
                       </td>
                     </tr>
                   )}
@@ -429,8 +429,11 @@ export const CsvTableEditor = forwardRef<EditorHandle, CsvTableEditorProps>(
                 <span>{table.headers.length} columns</span>
                 <span>{byteSize.toLocaleString()} B</span>
               </div>
-              <span className="hidden sm:inline text-zinc-600">
+              <span className="desktop-kbd-only text-zinc-600">
                 Click any cell to edit · Click header to rename
+              </span>
+              <span className="touch-ui-only text-zinc-600">
+                Tap any cell or header to edit
               </span>
             </div>
           </>

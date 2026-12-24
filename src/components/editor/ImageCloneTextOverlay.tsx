@@ -6,6 +6,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  getCurveAngleDeg,
   prepareLineRenderCache,
   releaseLineRenderCache,
   renderLineCacheToCanvas,
@@ -36,6 +37,8 @@ interface FineTuneState {
   extraSoftnessPx: number;
   fallbackFont: FallbackFontChoice;
   useSourceCloning: boolean;
+  followCurve: boolean;
+  tiltDeg: number;
 }
 
 const DEFAULT_FINE_TUNE: FineTuneState = {
@@ -44,6 +47,8 @@ const DEFAULT_FINE_TUNE: FineTuneState = {
   extraSoftnessPx: 0,
   fallbackFont: 'auto',
   useSourceCloning: true,
+  followCurve: true,
+  tiltDeg: 0,
 };
 
 export function ImageCloneTextOverlay({
@@ -420,6 +425,7 @@ export function ImageCloneTextOverlay({
         scannedLines.map((line) => {
           const isEditingThis = activeLine?.id === line.id;
           const isHovered = hoveredLineId === line.id;
+          const deg = getCurveAngleDeg(line.curve, line.bbox.x0, line.bbox.x1);
           return (
             <button
               key={line.id}
@@ -432,12 +438,13 @@ export function ImageCloneTextOverlay({
                 const work = workingCanvasRef.current;
                 if (work) openLineEditor(work, line, glyphBankRef.current);
               }}
-              title={`Click to clone-edit: "${line.text}"`}
+              title={`Edit line: "${line.text}"`}
               style={{
                 left: `${(line.bbox.x0 / dims.width) * 100}%`,
                 top: `${(line.bbox.y0 / dims.height) * 100}%`,
                 width: `${((line.bbox.x1 - line.bbox.x0) / dims.width) * 100}%`,
                 height: `${((line.bbox.y1 - line.bbox.y0) / dims.height) * 100}%`,
+                transform: Math.abs(deg) >= 0.4 ? `rotate(${deg.toFixed(2)}deg)` : undefined,
               }}
               className={`absolute rounded-[2px] transition-all cursor-text ${
                 isEditingThis
@@ -529,123 +536,196 @@ export function ImageCloneTextOverlay({
             </button>
           </div>
 
-          {statsLabel && (
-            <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 px-0.5">
-              <span className="text-emerald-400/90 truncate">{statsLabel}</span>
-              <span className="text-zinc-500 shrink-0 ml-2">Enter apply · Esc cancel</span>
-            </div>
-          )}
+          {(() => {
+            const detectedCurveDeg = getCurveAngleDeg(
+              activeLine.curve,
+              activeLine.bbox.x0,
+              activeLine.bbox.x1,
+            );
+            const hasCurve =
+              Math.abs(detectedCurveDeg) >= 0.25 ||
+              activeLine.curve.mode === 'quadratic';
 
-          {showFineTune && (
-            <div className="pt-2 border-t border-white/[0.08] space-y-2.5 text-[10px] font-mono">
-              <div className="grid grid-cols-3 gap-2">
-                <label className="space-y-1">
-                  <div className="flex justify-between text-zinc-400">
-                    <span>Tracking</span>
-                    <span className="text-zinc-200 tabular-nums">
-                      {fineTune.trackingPx >= 0 ? '+' : ''}
-                      {fineTune.trackingPx.toFixed(1)}px
+            return (
+              <>
+                {(statsLabel || hasCurve || activeLine.lowConfidenceWordCount > 0) && (
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono text-zinc-400 px-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      {statsLabel && (
+                        <span className="text-emerald-400/90 truncate">{statsLabel}</span>
+                      )}
+                      {hasCurve && (
+                        <span className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 tabular-nums">
+                          Curve Lock: {detectedCurveDeg >= 0 ? '+' : ''}
+                          {detectedCurveDeg.toFixed(1)}°
+                        </span>
+                      )}
+                      {activeLine.lowConfidenceWordCount > 0 && (
+                        <span className="inline-flex items-center px-1.5 py-px rounded bg-rose-500/15 border border-rose-500/35 text-rose-300">
+                          Low-conf OCR ({activeLine.lowConfidenceWordCount})
+                        </span>
+                      )}
+                    </div>
+                    <span className="desktop-kbd-only text-zinc-500 shrink-0 ml-2">
+                      Enter apply · Esc cancel
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    min={-2}
-                    max={4}
-                    step={0.1}
-                    value={fineTune.trackingPx}
-                    onChange={(e) =>
-                      setFineTune((p) => ({ ...p, trackingPx: Number(e.target.value) }))
-                    }
-                    className="w-full accent-amber-500 cursor-pointer"
-                  />
-                </label>
+                )}
 
-                <label className="space-y-1">
-                  <div className="flex justify-between text-zinc-400">
-                    <span>Baseline</span>
-                    <span className="text-zinc-200 tabular-nums">
-                      {fineTune.baselineShiftPx >= 0 ? '+' : ''}
-                      {fineTune.baselineShiftPx.toFixed(1)}px
-                    </span>
+                {showFineTune && (
+                  <div className="pt-2 border-t border-white/[0.08] space-y-2.5 text-[10px] font-mono">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <label className="space-y-1">
+                        <div className="flex justify-between text-zinc-400">
+                          <span>Tracking</span>
+                          <span className="text-zinc-200 tabular-nums">
+                            {fineTune.trackingPx >= 0 ? '+' : ''}
+                            {fineTune.trackingPx.toFixed(1)}px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-2}
+                          max={4}
+                          step={0.1}
+                          value={fineTune.trackingPx}
+                          onChange={(e) =>
+                            setFineTune((p) => ({ ...p, trackingPx: Number(e.target.value) }))
+                          }
+                          className="w-full accent-amber-500 cursor-pointer"
+                        />
+                      </label>
+
+                      <label className="space-y-1">
+                        <div className="flex justify-between text-zinc-400">
+                          <span>Baseline</span>
+                          <span className="text-zinc-200 tabular-nums">
+                            {fineTune.baselineShiftPx >= 0 ? '+' : ''}
+                            {fineTune.baselineShiftPx.toFixed(1)}px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-4}
+                          max={4}
+                          step={0.5}
+                          value={fineTune.baselineShiftPx}
+                          onChange={(e) =>
+                            setFineTune((p) => ({
+                              ...p,
+                              baselineShiftPx: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full accent-amber-500 cursor-pointer"
+                        />
+                      </label>
+
+                      <label className="space-y-1">
+                        <div className="flex justify-between text-zinc-400">
+                          <span>Softness</span>
+                          <span className="text-zinc-200 tabular-nums">
+                            {fineTune.extraSoftnessPx.toFixed(1)}px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1.2}
+                          step={0.1}
+                          value={fineTune.extraSoftnessPx}
+                          onChange={(e) =>
+                            setFineTune((p) => ({
+                              ...p,
+                              extraSoftnessPx: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full accent-amber-500 cursor-pointer"
+                        />
+                      </label>
+
+                      <label className="space-y-1">
+                        <div className="flex justify-between text-zinc-400">
+                          <span>Tilt</span>
+                          <span className="text-zinc-200 tabular-nums">
+                            {fineTune.tiltDeg >= 0 ? '+' : ''}
+                            {fineTune.tiltDeg.toFixed(1)}°
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-5}
+                          max={5}
+                          step={0.1}
+                          value={fineTune.tiltDeg}
+                          onChange={(e) =>
+                            setFineTune((p) => ({
+                              ...p,
+                              tiltDeg: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full accent-amber-500 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1">
+                        <span className="text-zinc-500 mr-1">Fallback:</span>
+                        {(['auto', 'serif', 'sans', 'mono'] as FallbackFontChoice[]).map(
+                          (f) => (
+                            <button
+                              key={f}
+                              type="button"
+                              onClick={() => setFineTune((p) => ({ ...p, fallbackFont: f }))}
+                              className={`px-1.5 py-0.5 rounded uppercase transition-colors cursor-pointer ${
+                                fineTune.fallbackFont === f
+                                  ? 'bg-amber-500 text-zinc-950 font-semibold'
+                                  : 'bg-[#181A20] border border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              {f}
+                            </button>
+                          ),
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-zinc-300">
+                          <input
+                            type="checkbox"
+                            checked={fineTune.followCurve}
+                            onChange={(e) =>
+                              setFineTune((p) => ({
+                                ...p,
+                                followCurve: e.target.checked,
+                              }))
+                            }
+                            className="accent-amber-500"
+                          />
+                          <span>Follow Scan Curve</span>
+                        </label>
+
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-zinc-300">
+                          <input
+                            type="checkbox"
+                            checked={fineTune.useSourceCloning}
+                            onChange={(e) =>
+                              setFineTune((p) => ({
+                                ...p,
+                                useSourceCloning: e.target.checked,
+                              }))
+                            }
+                            className="accent-amber-500"
+                          />
+                          <span>Clone Glyphs</span>
+                        </label>
+                      </div>
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={-4}
-                    max={4}
-                    step={0.5}
-                    value={fineTune.baselineShiftPx}
-                    onChange={(e) =>
-                      setFineTune((p) => ({
-                        ...p,
-                        baselineShiftPx: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full accent-amber-500 cursor-pointer"
-                  />
-                </label>
-
-                <label className="space-y-1">
-                  <div className="flex justify-between text-zinc-400">
-                    <span>Softness</span>
-                    <span className="text-zinc-200 tabular-nums">
-                      {fineTune.extraSoftnessPx.toFixed(1)}px
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1.2}
-                    step={0.1}
-                    value={fineTune.extraSoftnessPx}
-                    onChange={(e) =>
-                      setFineTune((p) => ({
-                        ...p,
-                        extraSoftnessPx: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full accent-amber-500 cursor-pointer"
-                  />
-                </label>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
-                  <span className="text-zinc-500 mr-1">Fallback:</span>
-                  {(['auto', 'serif', 'sans', 'mono'] as FallbackFontChoice[]).map(
-                    (f) => (
-                      <button
-                        key={f}
-                        type="button"
-                        onClick={() => setFineTune((p) => ({ ...p, fallbackFont: f }))}
-                        className={`px-1.5 py-0.5 rounded uppercase transition-colors cursor-pointer ${
-                          fineTune.fallbackFont === f
-                            ? 'bg-amber-500 text-zinc-950 font-semibold'
-                            : 'bg-[#181A20] border border-white/[0.08] text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        {f}
-                      </button>
-                    ),
-                  )}
-                </div>
-
-                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={fineTune.useSourceCloning}
-                    onChange={(e) =>
-                      setFineTune((p) => ({
-                        ...p,
-                        useSourceCloning: e.target.checked,
-                      }))
-                    }
-                    className="accent-amber-500"
-                  />
-                  <span>Clone Glyphs</span>
-                </label>
-              </div>
-            </div>
-          )}
+                )}
+              </>
+            );
+          })()}
         </div>
       )}
     </div>

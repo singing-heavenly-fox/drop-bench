@@ -211,3 +211,16 @@ input[type="range"].bench-slider::-moz-range-thumb:hover {
     font-size: 16px;
   }
 }
+
+/* Hide desktop keyboard/hover copy on small viewports and touch-primary screens */
+@media (max-width: 767px), (pointer: coarse) {
+  .desktop-kbd-only {
+    display: none !important;
+  }
+}
+
+@media (min-width: 768px) and (pointer: fine) {
+  .touch-ui-only {
+    display: none !important;
+  }
+}

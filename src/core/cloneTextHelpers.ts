@@ -4,20 +4,20 @@
    and bilinear background reconstruction for Clone Text.
    ------------------------------------------------------------------ */
 
-export interface BBox {
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
-}
+import {
+  clampNum,
+  median,
+  rgbDist,
+  type BandPixelBuffer,
+  type BBox,
+  type LineCurve,
+} from './curveDeskew';
 
-/** Single readback pixel slice covering y in [originY, originY + height) across full width */
-export interface BandPixelBuffer {
-  data: Uint8ClampedArray;
-  width: number;
-  height: number;
-  originY: number;
-}
+export { clampNum as clamp, median, rgbDist };
+export type { BandPixelBuffer, BBox, LineCurve };
+
+/** Strictly allow printable ASCII glyphs into GlyphBank (blocks foreign script / blob hallucinations) */
+export const VALID_GLYPH_CHAR_RE = /^[A-Za-z0-9.,:;!?'"()\-/%&+=$@#]$/;
 
 export interface TargetStyleSignature {
   inkRgb: [number, number, number];
@@ -41,7 +41,7 @@ export interface HarvestedGlyph {
   /** Tightly cropped ink width & height in sourceCanvas px */
   inkWidth: number;
   inkHeight: number;
-  /** Signed distance from tight ink bottom to parent line's baselineY (+ = descender) */
+  /** Signed distance from tight ink bottom to curved parent baseline (+ = descender) */
   baselineOffset: number;
   confidence: number;
   /** Pure monochrome ink opacity mask (0..255), length = inkWidth * inkHeight */
@@ -78,6 +78,8 @@ export interface OcrLineInfo {
   text: string;
   bbox: BBox;
   style: TargetStyleSignature;
+  curve: LineCurve;
+  lowConfidenceWordCount: number;
   words: OcrWordInfo[];
   symbols: OcrSymbolInfo[];
 }
@@ -98,6 +100,10 @@ export interface CloneRenderOptions {
   extraSoftnessPx?: number;
   fallbackFont?: FallbackFontChoice;
   useSourceCloning?: boolean;
+  /** Follow detected scan tilt/curvature (true by default) */
+  followCurve?: boolean;
+  /** Manual fine tilt adjustment in degrees (-5..+5) */
+  tiltDeg?: number;
   /** Optional right clip boundary in sourceCanvas px */
   maxRightX?: number;
 }
@@ -110,30 +116,7 @@ export interface CloneRenderResult {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-export function rgbDist(
-  r1: number,
-  g1: number,
-  b1: number,
-  r2: number,
-  g2: number,
-  b2: number,
-): number {
-  const dr = r1 - r2;
-  const dg = g1 - g2;
-  const db = b1 - b2;
-  return Math.sqrt(dr * dr + dg * dg + db * db);
-}
-
-export function median(arr: number[]): number {
-  if (arr.length === 0) return 0;
-  const sorted = [...arr].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[mid]
-    : (sorted[mid - 1] + sorted[mid]) / 2;
+  return clampNum(v, lo, hi);
 }
 
 /** Perform ONE GPU->CPU readback across the target vertical band. */
@@ -296,6 +279,7 @@ function extractCleanedGlyphMask(
   height: number;
   alphaMask: Uint8Array;
   inkRgb: [number, number, number];
+  keptCompCount: number;
 } | null {
   const x0 = clamp(Math.floor(rawBBox.x0), 0, buf.width);
   const x1 = clamp(Math.ceil(rawBBox.x1), x0, buf.width);
@@ -505,6 +489,7 @@ function extractCleanedGlyphMask(
     height: tightH,
     alphaMask: trimmed,
     inkRgb,
+    keptCompCount: Math.max(1, comps.length - dropLabels.size),
   };
 }
 
@@ -530,6 +515,12 @@ export function analyzeTargetLineStyleFromBuf(
   symbols: OcrSymbolInfo[],
   fallbackBaselineY?: number,
 ): TargetStyleSignature {
+  // Ignore low-confidence / garbled foreign-script words when estimating style metrics
+  const trustedWords = words.filter((w) => w.confidence >= 45);
+  const activeWords = trustedWords.length > 0 ? trustedWords : words;
+  const trustedSyms = trustedWords.flatMap((w) => w.symbols);
+  const activeSymbols = trustedSyms.length > 0 ? trustedSyms : symbols;
+
   const { bgRgb, inkRgb, isDarkInk } = estimateInkAndBgFromBuf(buf, lineBBox);
   const maxInkDist = Math.max(
     42,
@@ -541,7 +532,7 @@ export function analyzeTargetLineStyleFromBuf(
   const capHeights: number[] = [];
   const baseBottoms: number[] = [];
 
-  for (const s of symbols) {
+  for (const s of activeSymbols) {
     const tb = s.tightBBox;
     const sh = tb.y1 - tb.y0;
     if (sh < 3) continue;
@@ -569,7 +560,7 @@ export function analyzeTargetLineStyleFromBuf(
 
   // Measure inter-character gap (within words, including tracked UI headers) & inter-word gap
   const charGaps: number[] = [];
-  for (const w of words) {
+  for (const w of activeWords) {
     for (let i = 1; i < w.symbols.length; i++) {
       const gap = w.symbols[i].tightBBox.x0 - w.symbols[i - 1].tightBBox.x1;
       if (gap >= 0.3 && gap < lineHeight * 0.9) {
@@ -581,8 +572,8 @@ export function analyzeTargetLineStyleFromBuf(
     charGaps.length > 0 ? median(charGaps) : Math.max(1, lineHeight * 0.08);
 
   const wordGaps: number[] = [];
-  for (let i = 1; i < words.length; i++) {
-    const wg = words[i].tightBBox.x0 - words[i - 1].tightBBox.x1;
+  for (let i = 1; i < activeWords.length; i++) {
+    const wg = activeWords[i].tightBBox.x0 - activeWords[i - 1].tightBBox.x1;
     if (wg > Math.max(2, charGap * 1.35) && wg < lineHeight * 1.8) {
       wordGaps.push(wg);
     }
@@ -645,8 +636,8 @@ export function analyzeTargetLineStyleFromBuf(
 
   // Monospace check
   let detectedFont: 'serif' | 'sans' | 'mono' = 'sans';
-  if (symbols.length >= 6) {
-    const advs = symbols.map((s) => s.advanceWidth).filter((a) => a > 0);
+  if (activeSymbols.length >= 6) {
+    const advs = activeSymbols.map((s) => s.advanceWidth).filter((a) => a > 0);
     const meanAdv = advs.reduce((s, v) => s + v, 0) / Math.max(1, advs.length);
     const narrowCount = advs.filter((a) => Math.abs(a - meanAdv) < meanAdv * 0.15).length;
     if (narrowCount / Math.max(1, advs.length) > 0.8) {
@@ -656,10 +647,10 @@ export function analyzeTargetLineStyleFromBuf(
 
   // Serif detection works for BOTH regular AND bold fonts (e.g. Bold Times/Georgia headings)
   let isSerif = false;
-  if (detectedFont !== 'mono' && symbols.length >= 3) {
+  if (detectedFont !== 'mono' && activeSymbols.length >= 3) {
     let serifHits = 0;
     let checked = 0;
-    for (const s of symbols) {
+    for (const s of activeSymbols) {
       if (!/[HIJMNTUVWYijlmnprtuv]/.test(s.text)) continue;
       const tb = s.tightBBox;
       const sx0 = clamp(Math.floor(tb.x0), 0, buf.width - 1);
@@ -731,6 +722,8 @@ export function analyzeTargetLineStyleFromBuf(
 /**
  * Harvest a tightly-cropped, sliver-free monochrome alpha glyph directly from
  * the already read BandPixelBuffer (zero GPU readback!).
+ * Enforces strict ASCII, confidence >= 78, aspect ratio (0.12..2.2), and
+ * multi-component blob rejection so foreign scripts never enter GlyphBank.
  */
 export function harvestGlyphFromBuffer(
   buf: BandPixelBuffer,
@@ -738,8 +731,9 @@ export function harvestGlyphFromBuffer(
   parentStyle: TargetStyleSignature,
   lineId: string,
   lineCenterY: number,
+  parentCurve?: LineCurve,
 ): HarvestedGlyph | null {
-  if (sym.confidence < 75 || sym.text.trim().length !== 1) return null;
+  if (sym.confidence < 78 || !VALID_GLYPH_CHAR_RE.test(sym.text)) return null;
 
   const maxInkDist = Math.max(
     42,
@@ -756,11 +750,25 @@ export function harvestGlyphFromBuffer(
   const extracted = extractCleanedGlyphMask(buf, sym.bbox, bg, maxInkDist);
   if (!extracted || extracted.width < 1 || extracted.height < 1) return null;
 
+  const aspect = extracted.width / Math.max(1, extracted.height);
+  if (aspect < 0.12 || aspect > 2.2) return null;
+  if (
+    extracted.keptCompCount >= 4 ||
+    (extracted.keptCompCount === 3 && sym.text !== '%')
+  ) {
+    return null;
+  }
+
+  const symCenterX = (extracted.tightBBox.x0 + extracted.tightBBox.x1) / 2;
+  const localBaselineY = parentCurve
+    ? parentCurve.evalY(symCenterX)
+    : parentStyle.baselineY;
+
   return {
     char: sym.text,
     inkWidth: extracted.width,
     inkHeight: extracted.height,
-    baselineOffset: extracted.tightBBox.y1 - parentStyle.baselineY,
+    baselineOffset: extracted.tightBBox.y1 - localBaselineY,
     confidence: sym.confidence,
     alphaMask: extracted.alphaMask,
     sourceInkRgb: extracted.inkRgb,
@@ -981,6 +989,163 @@ export function buildCleanBackgroundCanvas(
 }
 
 /**
+ * Curved-ribbon background reconstruction: for each column `x`, samples clean
+ * paper immediately above `topY(x)` and below `botY(x)` and paints ONLY inside
+ * the curved text ribbon (`alpha = 0` outside so tilted neighbor lines stay untouched).
+ */
+export function buildCurvedRibbonEraseCanvas(params: {
+  sourceCanvas: HTMLCanvasElement;
+  originX: number;
+  originY: number;
+  stripWidth: number;
+  stripHeight: number;
+  curve: LineCurve;
+  knownBgRgb?: [number, number, number];
+}): HTMLCanvasElement {
+  const {
+    sourceCanvas,
+    originX,
+    originY,
+    stripWidth,
+    stripHeight,
+    curve,
+    knownBgRgb,
+  } = params;
+  const cw = sourceCanvas.width;
+  const ch = sourceCanvas.height;
+  const w = Math.max(1, stripWidth);
+  const h = Math.max(1, stripHeight);
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const oCtx = outCanvas.getContext('2d');
+  const sCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!oCtx || !sCtx) return outCanvas;
+
+  const padSample = 4;
+  const ribbonPadTop = Math.max(3, Math.round(curve.lineHeight * 0.16));
+  const ribbonPadBot = Math.max(3, Math.round(curve.lineHeight * 0.18));
+
+  const rx0 = Math.max(0, originX - 2);
+  const ry0 = Math.max(0, originY - padSample - 2);
+  const rx1 = Math.min(cw, originX + w + 2);
+  const ry1 = Math.min(ch, originY + h + padSample + 2);
+  const rw = Math.max(1, rx1 - rx0);
+  const rh = Math.max(1, ry1 - ry0);
+  const data = sCtx.getImageData(rx0, ry0, rw, rh).data;
+  const fallbackBg = knownBgRgb ?? [255, 255, 255];
+
+  const pxAt = (gx: number, gy: number): [number, number, number, number] => {
+    const lx = clamp(Math.round(gx) - rx0, 0, rw - 1);
+    const ly = clamp(Math.round(gy) - ry0, 0, rh - 1);
+    const idx = (ly * rw + lx) * 4;
+    return [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+  };
+
+  const outImg = oCtx.createImageData(w, h);
+  const out = outImg.data;
+  const ringLums: number[] = [];
+  const topEdges: Array<[number, number, number]> = new Array(w);
+  const botEdges: Array<[number, number, number]> = new Array(w);
+  const topYs = new Float32Array(w);
+  const botYs = new Float32Array(w);
+
+  for (let col = 0; col < w; col++) {
+    const gx = originX + col;
+    const baseY = curve.evalY(gx);
+    const topY = baseY - curve.ascent - ribbonPadTop;
+    const botY = baseY + curve.descent + ribbonPadBot;
+    topYs[col] = topY;
+    botYs[col] = botY;
+
+    const tRs: number[] = [];
+    const tGs: number[] = [];
+    const tBs: number[] = [];
+    const bRs: number[] = [];
+    const bGs: number[] = [];
+    const bBs: number[] = [];
+
+    const topSampleBase = Math.floor(topY);
+    const botSampleBase = Math.ceil(botY);
+    for (let d = 1; d <= padSample; d++) {
+      const [tr, tg, tb, ta] = pxAt(gx, topSampleBase - d);
+      if (ta >= 128 && rgbDist(tr, tg, tb, fallbackBg[0], fallbackBg[1], fallbackBg[2]) < 52) {
+        tRs.push(tr);
+        tGs.push(tg);
+        tBs.push(tb);
+        ringLums.push(0.299 * tr + 0.587 * tg + 0.114 * tb);
+      }
+      const [br, bg, bb, ba] = pxAt(gx, botSampleBase + d);
+      if (ba >= 128 && rgbDist(br, bg, bb, fallbackBg[0], fallbackBg[1], fallbackBg[2]) < 52) {
+        bRs.push(br);
+        bGs.push(bg);
+        bBs.push(bb);
+        ringLums.push(0.299 * br + 0.587 * bg + 0.114 * bb);
+      }
+    }
+
+    topEdges[col] =
+      tRs.length > 0
+        ? [Math.round(median(tRs)), Math.round(median(tGs)), Math.round(median(tBs))]
+        : col > 0
+          ? topEdges[col - 1]
+          : fallbackBg;
+    botEdges[col] =
+      bRs.length > 0
+        ? [Math.round(median(bRs)), Math.round(median(bGs)), Math.round(median(bBs))]
+        : col > 0
+          ? botEdges[col - 1]
+          : fallbackBg;
+  }
+
+  let noiseStd = 0.7;
+  if (ringLums.length >= 6) {
+    const mean = ringLums.reduce((s, v) => s + v, 0) / ringLums.length;
+    const variance =
+      ringLums.reduce((s, v) => s + (v - mean) * (v - mean), 0) / ringLums.length;
+    noiseStd = clamp(Math.sqrt(variance) * 0.45, 0.35, 1.8);
+  }
+
+  for (let col = 0; col < w; col++) {
+    const gx = originX + col;
+    const topY = topYs[col];
+    const botY = botYs[col];
+    const spanY = Math.max(1, botY - topY);
+    const tRgb = topEdges[col];
+    const bRgb = botEdges[col];
+
+    const localTop = clamp(Math.floor(topY - originY), 0, h - 1);
+    const localBot = clamp(Math.ceil(botY - originY), localTop, h - 1);
+
+    for (let py = localTop; py <= localBot; py++) {
+      const gy = originY + py;
+      const v = clamp((gy - topY) / spanY, 0, 1);
+
+      const distEdge = Math.min(gy - topY, botY - gy);
+      const alpha =
+        distEdge < 0
+          ? clamp(Math.round((1 + distEdge) * 255), 0, 255)
+          : distEdge < 0.7
+            ? clamp(Math.round(205 + (distEdge / 0.7) * 50), 180, 255)
+            : 255;
+
+      const seed = Math.sin(gx * 12.9898 + gy * 78.233) * 43758.5453;
+      const grain = ((seed - Math.floor(seed)) * 2 - 1) * noiseStd;
+
+      const idx = (py * w + col) * 4;
+      out[idx] = clamp(Math.round(tRgb[0] * (1 - v) + bRgb[0] * v + grain), 0, 255);
+      out[idx + 1] = clamp(Math.round(tRgb[1] * (1 - v) + bRgb[1] * v + grain), 0, 255);
+      out[idx + 2] = clamp(Math.round(tRgb[2] * (1 - v) + bRgb[2] * v + grain), 0, 255);
+      out[idx + 3] = alpha;
+    }
+  }
+
+  oCtx.putImageData(outImg, 0, 0);
+  return outCanvas;
+}
+
+/**
  * Character-level prefix and suffix preservation (no snapping mid-word backward!).
  * Example: "International" -> "Interheloo" preserves exact "Inter" (`prefixLen = 5`).
  */
@@ -1064,10 +1229,10 @@ export function renderCalibratedFallbackGlyph(opts: {
 
   const cssFont =
     fontChoice === 'serif'
-      ? 'Georgia, "Times New Roman", Times, serif'
+      ? 'Georgia, "Times New Roman", "Noto Sans Devanagari", "Nirmala UI", serif'
       : fontChoice === 'mono'
-        ? '"JetBrains Mono", "Courier New", monospace'
-        : 'Inter, Helvetica, Arial, sans-serif';
+        ? '"JetBrains Mono", "Courier New", "Noto Sans Devanagari", "Nirmala UI", monospace'
+        : 'Inter, Helvetica, Arial, "Noto Sans Devanagari", "Kohinoor Devanagari", "Nirmala UI", sans-serif';
 
   const capRatio = measureFontCapHeightRatio(cssFont, weight);
   const fontSize = Math.max(8, capHeightPx / Math.max(0.5, capRatio));
@@ -1080,7 +1245,7 @@ export function renderCalibratedFallbackGlyph(opts: {
   const rawW = Math.max(fontSize * 0.25, metrics.width);
 
   const cw = Math.max(8, Math.ceil(rawW + pad * 2));
-  const ch = Math.max(8, Math.ceil(fontSize * 1.45 + pad * 2));
+  const ch = Math.max(8, Math.ceil(fontSize * 1.65 + pad * 2));
   canvas.width = cw;
   canvas.height = ch;
 

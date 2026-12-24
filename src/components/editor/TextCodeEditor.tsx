@@ -451,7 +451,7 @@ export const TextCodeEditor = forwardRef<EditorHandle, TextCodeEditorProps>(
             >
               <Icon name="Search" size={12} strokeWidth={2} />
               <span>Find</span>
-              <kbd className="hidden sm:inline-flex kbd-cap ml-0.5 text-[9px]">Ctrl+F</kbd>
+              <kbd className="hidden sm:inline-flex kbd-cap ml-0.5 text-[9px] desktop-kbd-only">Ctrl+F</kbd>
             </button>
           </div>
         </div>
@@ -609,7 +609,7 @@ export const TextCodeEditor = forwardRef<EditorHandle, TextCodeEditorProps>(
             <span className="hidden sm:inline">{stats.chars.toLocaleString()} chars</span>
             <span>{stats.bytes.toLocaleString()} B</span>
           </div>
-          <span className="hidden sm:inline text-zinc-600">
+          <span className="hidden sm:inline text-zinc-600 desktop-kbd-only">
             Tab: 2 spaces · Shift+Tab: outdent
           </span>
         </div>

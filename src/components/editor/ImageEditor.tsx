@@ -15,7 +15,12 @@ import {
   useState,
 } from 'react';
 import { Icon } from '../icons';
-import { createOcrSession, type CloneOcrSession } from '../../core/cloneTextEngine';
+import {
+  createOcrSession,
+  detectGlobalSkewAngle,
+  rotateCanvasWithPaperBg,
+  type CloneOcrSession,
+} from '../../core/cloneTextEngine';
 import { ImageCloneTextOverlay } from './ImageCloneTextOverlay';
 import type { EditorHandle } from './types';
 
@@ -149,6 +154,8 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
     const [historyInfo, setHistoryInfo] = useState({ index: 0, length: 0 });
     const [workRevision, setWorkRevision] = useState(0);
     const [canvasDirty, setCanvasDirty] = useState(false);
+    const [manualSkewDeg, setManualSkewDeg] = useState(0);
+    const [deskewNotice, setDeskewNotice] = useState<string | null>(null);
 
     const ocrSessionRef = useRef<CloneOcrSession | null>(null);
     if (!ocrSessionRef.current && typeof document !== 'undefined') {
@@ -232,6 +239,8 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
         ctx.putImageData(cloneImageData(snap.imageData), 0, 0);
         historyIdxRef.current = index;
         setHistoryInfo({ index, length: historyRef.current.length });
+        setManualSkewDeg(0);
+        setDeskewNotice(null);
         setWorkRevision((r) => r + 1);
         setCanvasDirty(index > 0);
         syncPreviewCanvas();
@@ -242,15 +251,29 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
     const renderExportCanvas = useCallback((): HTMLCanvasElement | null => {
       const work = workingCanvasRef.current;
       if (!work) return null;
+      const source =
+        Math.abs(manualSkewDeg) > 0.05
+          ? rotateCanvasWithPaperBg(work, manualSkewDeg)
+          : work;
       const out = document.createElement('canvas');
-      out.width = work.width;
-      out.height = work.height;
+      out.width = source.width;
+      out.height = source.height;
       const ctx = out.getContext('2d');
-      if (!ctx) return null;
+      if (!ctx) {
+        if (source !== work) {
+          source.width = 0;
+          source.height = 0;
+        }
+        return null;
+      }
       ctx.filter = buildCssFilter(adj);
-      ctx.drawImage(work, 0, 0);
+      ctx.drawImage(source, 0, 0);
+      if (source !== work) {
+        source.width = 0;
+        source.height = 0;
+      }
       return out;
-    }, [adj]);
+    }, [adj, manualSkewDeg]);
 
     // Load original image once
     useEffect(() => {
@@ -311,8 +334,8 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
     // Dirty flag
     useEffect(() => {
       if (loading) return;
-      onDirtyChange(canvasDirty || !isDefaultAdj(adj));
-    }, [canvasDirty, adj, loading, onDirtyChange]);
+      onDirtyChange(canvasDirty || !isDefaultAdj(adj) || Math.abs(manualSkewDeg) > 0.05);
+    }, [canvasDirty, adj, manualSkewDeg, loading, onDirtyChange]);
 
     // Debounced live estimated size
     useEffect(() => {
@@ -390,6 +413,51 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
       },
       [pushHistory, syncPreviewCanvas],
     );
+
+    const commitRotationDeg = useCallback(
+      (deg: number, noticeMsg?: string) => {
+        const work = workingCanvasRef.current;
+        if (!work) return;
+        const rotated = rotateCanvasWithPaperBg(work, deg);
+        work.width = rotated.width;
+        work.height = rotated.height;
+        work.getContext('2d')?.drawImage(rotated, 0, 0);
+        rotated.width = 0;
+        rotated.height = 0;
+
+        setCropRect(null);
+        setManualSkewDeg(0);
+        if (noticeMsg) setDeskewNotice(noticeMsg);
+        pushHistory(work);
+        setCanvasDirty(true);
+        syncPreviewCanvas();
+      },
+      [pushHistory, syncPreviewCanvas],
+    );
+
+    const handleAutoDeskew = useCallback(() => {
+      const work = workingCanvasRef.current;
+      if (!work) return;
+      const detectedDeg = detectGlobalSkewAngle(work);
+      if (Math.abs(detectedDeg) < 0.2) {
+        setManualSkewDeg(0);
+        setDeskewNotice('Already level (0.0°)');
+        return;
+      }
+      commitRotationDeg(
+        detectedDeg,
+        `Straightened ${detectedDeg >= 0 ? '+' : ''}${detectedDeg.toFixed(1)}°`,
+      );
+    }, [commitRotationDeg]);
+
+    const applyPendingSkewIfNeeded = useCallback(() => {
+      if (Math.abs(manualSkewDeg) > 0.05) {
+        commitRotationDeg(
+          manualSkewDeg,
+          `Applied tilt ${manualSkewDeg >= 0 ? '+' : ''}${manualSkewDeg.toFixed(1)}°`,
+        );
+      }
+    }, [manualSkewDeg, commitRotationDeg]);
 
     const applyCrop = useCallback(() => {
       const work = workingCanvasRef.current;
@@ -706,6 +774,8 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
           setHistoryInfo({ index: 0, length: 1 });
           setWorkRevision((r) => r + 1);
           setAdj(DEFAULT_ADJ);
+          setManualSkewDeg(0);
+          setDeskewNotice(null);
           setCropRect(null);
           setZoom('fit');
           setTool('none');
@@ -906,6 +976,73 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
               />
             </span>
           </button>
+
+          {/* Straighten / Fine Deskew Angle (-10°..+10°, step 0.1°) */}
+          <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
+                Straighten
+              </span>
+              <span className="font-mono text-[11px] text-amber-400 tabular-nums">
+                {manualSkewDeg >= 0 ? '+' : ''}
+                {manualSkewDeg.toFixed(1)}°
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-10}
+              max={10}
+              step={0.1}
+              value={manualSkewDeg}
+              onChange={(e) => {
+                setDeskewNotice(null);
+                setManualSkewDeg(Number(e.target.value));
+              }}
+              aria-label="Fine straighten angle in degrees"
+              className="bench-slider"
+              style={{
+                background: `linear-gradient(to right, #F59E0B ${((manualSkewDeg + 10) / 20) * 100}%, rgba(255,255,255,0.10) ${((manualSkewDeg + 10) / 20) * 100}%)`,
+              }}
+            />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleAutoDeskew}
+                className="flex-1 min-h-[36px] sm:min-h-0 sm:h-7 px-2 rounded-md border border-white/[0.1] bg-[#181A20] hover:border-amber-500/45 hover:text-amber-300 font-mono text-[11px] text-zinc-200 inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Icon name="Sparkles" size={11} />
+                <span>Auto-Deskew</span>
+              </button>
+              {Math.abs(manualSkewDeg) > 0.05 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setManualSkewDeg(0)}
+                    className="min-h-[36px] sm:min-h-0 sm:h-7 px-2 rounded-md text-[11px] font-mono text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      commitRotationDeg(
+                        manualSkewDeg,
+                        `Straightened ${manualSkewDeg >= 0 ? '+' : ''}${manualSkewDeg.toFixed(1)}°`,
+                      )
+                    }
+                    className="min-h-[36px] sm:min-h-0 sm:h-7 px-2.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-[11px] font-mono cursor-pointer"
+                  >
+                    Apply
+                  </button>
+                </>
+              )}
+            </div>
+            {deskewNotice && (
+              <p className="font-mono text-[10px] text-emerald-400/90">
+                {deskewNotice}
+              </p>
+            )}
+          </div>
         </div>
 
         {mime === 'image/gif' && (
@@ -990,6 +1127,15 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
             >
               <Icon name="FlipVertical2" size={14} />
             </button>
+            <button
+              type="button"
+              onClick={handleAutoDeskew}
+              title="Detect & straighten page skew (-10°..+10°) in 1 tap"
+              className="shrink-0 inline-flex items-center gap-1.5 h-10 md:h-7 px-2.5 rounded-md border border-white/[0.08] bg-[#181A20] hover:border-amber-500/45 hover:text-amber-300 text-[11px] font-mono text-zinc-300 transition-colors cursor-pointer"
+            >
+              <Icon name="Sparkles" size={12} className="text-amber-400" />
+              <span>Auto-Deskew</span>
+            </button>
 
             <span className="shrink-0 w-px h-4 bg-white/[0.08] mx-0.5" />
 
@@ -1012,7 +1158,10 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
 
             <button
               type="button"
-              onClick={toggleCropMode}
+              onClick={() => {
+                applyPendingSkewIfNeeded();
+                toggleCropMode();
+              }}
               className={`shrink-0 inline-flex items-center gap-1.5 h-10 md:h-7 px-2.5 rounded-md border text-[11px] font-mono transition-colors cursor-pointer ${
                 tool === 'crop'
                   ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
@@ -1026,6 +1175,7 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
             <button
               type="button"
               onClick={() => {
+                applyPendingSkewIfNeeded();
                 setCropRect(null);
                 setTool((prev) => (prev === 'redact' ? 'none' : 'redact'));
               }}
@@ -1042,6 +1192,7 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
             <button
               type="button"
               onClick={() => {
+                applyPendingSkewIfNeeded();
                 setCropRect(null);
                 setTool((prev) => (prev === 'clone-text' ? 'none' : 'clone-text'));
               }}
@@ -1238,21 +1389,44 @@ export const ImageEditor = forwardRef<EditorHandle, ImageEditorProps>(
                 ref={canvasRef}
                 style={
                   zoom === 'fit'
-                    ? { filter: buildCssFilter(adj) }
+                    ? {
+                        filter: buildCssFilter(adj),
+                        transform:
+                          Math.abs(manualSkewDeg) > 0.05
+                            ? `rotate(${manualSkewDeg}deg)`
+                            : undefined,
+                      }
                     : {
                         width: `${Math.max(1, Math.round(dims.width * zoom))}px`,
                         height: `${Math.max(1, Math.round(dims.height * zoom))}px`,
                         maxWidth: 'none',
                         maxHeight: 'none',
                         filter: buildCssFilter(adj),
+                        transform:
+                          Math.abs(manualSkewDeg) > 0.05
+                            ? `rotate(${manualSkewDeg}deg)`
+                            : undefined,
                       }
                 }
                 className={
                   zoom === 'fit'
-                    ? 'block max-w-full max-h-[calc(100dvh-230px)] md:max-h-[calc(88dvh-215px)] w-auto h-auto rounded-sm'
-                    : 'block shrink-0 rounded-sm'
+                    ? 'block max-w-full max-h-[calc(100dvh-230px)] md:max-h-[calc(88dvh-215px)] w-auto h-auto rounded-sm transition-transform duration-75'
+                    : 'block shrink-0 rounded-sm transition-transform duration-75'
                 }
               />
+
+              {/* Subtle horizontal alignment guide lines while dialing Straighten slider */}
+              {Math.abs(manualSkewDeg) > 0.05 && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 grid grid-rows-4 opacity-50"
+                >
+                  <div className="border-b border-amber-400/50 border-dashed" />
+                  <div className="border-b border-amber-400/65 border-dashed" />
+                  <div className="border-b border-amber-400/50 border-dashed" />
+                  <div />
+                </div>
+              )}
 
               {/* Interactive Crop / Redact Overlay with 40x40px corner/edge touch hit targets */}
               {activeOverlayRect && activeOverlayRect.w > 0 && activeOverlayRect.h > 0 && (

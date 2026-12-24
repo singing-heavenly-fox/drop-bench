@@ -476,7 +476,7 @@ export function ActionDeck({
                       <>
                         <Icon name="Play" size={14} strokeWidth={2.5} className="fill-current" />
                         <span>{getExecuteLabel(action, files)}</span>
-                        <kbd className="hidden sm:inline-flex kbd-cap-dark ml-1">↵</kbd>
+                        <kbd className="hidden sm:inline-flex kbd-cap-dark ml-1 desktop-kbd-only">↵</kbd>
                       </>
                     )}
                   </button>

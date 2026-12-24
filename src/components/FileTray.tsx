@@ -236,7 +236,7 @@ export function FileTray({
                 </div>
 
                 {/* Desktop right-side controls (always visible, zero hover-only traps) */}
-                <div className="hidden md:flex shrink-0 items-center gap-0.5">
+                <div className="desktop-kbd-only flex shrink-0 items-center gap-0.5">
                   {file.isEdited && (
                     <button
                       type="button"
@@ -313,8 +313,8 @@ export function FileTray({
                 </div>
               </div>
 
-              {/* Mobile permanent bottom action bar (>= 40x40px touch targets, zero hover traps) */}
-              <div className="flex md:hidden items-center justify-between gap-1.5 pt-2.5 mt-2.5 border-t border-white/[0.06]">
+              {/* Mobile/touch permanent bottom action bar (>= 40x40px touch targets, zero hover traps) */}
+              <div className="touch-ui-only flex items-center justify-between gap-1.5 pt-2.5 mt-2.5 border-t border-white/[0.06]">
                 <div className="flex items-center gap-1.5">
                   {editable && (
                     <button
